@@ -1,0 +1,6 @@
+{
+  "name": "CampusConnect",
+  "description": "Verified campus tech events, hackathons, and developer meetups database for Kochi and Kerala with direct Google Sheets synchronization.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
