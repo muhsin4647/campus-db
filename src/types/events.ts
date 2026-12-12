@@ -7,6 +7,34 @@ export type RegistrationStatus =
   | 'Event Full'
   | 'Unknown';
 
+export type GenderEligibility = 'All Genders' | 'Women & Diversity';
+
+export type ApplicationStatus =
+  | 'Applied'
+  | 'Shortlisted'
+  | 'Submitted'
+  | 'Finalist'
+  | 'Withdrawn';
+
+export interface AppliedHackathon {
+  id: string;
+  linkedEventId?: string | null;
+  title: string;
+  organizer: string;
+  platformOrSource: string;
+  registrationUrl: string;
+  dateTimeDisplay: string;
+  location: string;
+  mode: AttendanceMode;
+  prizePoolDisplay: string;
+  status: ApplicationStatus;
+  teamName: string;
+  projectIdea: string;
+  notes: string;
+  appliedAtIst: string;
+  updatedAtIso: string;
+}
+
 export interface CampusEvent {
   id: string;
   event: string;
@@ -27,6 +55,11 @@ export interface CampusEvent {
   priorityRank: number;
   verificationNotes: string;
   priceDisplay: string;
+  hasPrizePool?: boolean;
+  prizePoolDisplay?: string;
+  genderEligibility?: GenderEligibility;
+  latitude?: number | null;
+  longitude?: number | null;
 }
 
 export interface ExcludedEvent {

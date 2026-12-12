@@ -1,4 +1,4 @@
-import type { CampusEvent, ExcludedEvent } from '../types/events.ts';
+import type { AppliedHackathon, CampusEvent, ExcludedEvent } from '../types/events.ts';
 import type { ReminderPreferences } from './reminders.ts';
 import { getFirebaseIdToken } from './googleAuth.ts';
 
@@ -104,5 +104,35 @@ export async function logSheetSyncToDb(payload: {
     body: JSON.stringify(payload),
   }).catch(() => {
     // Non-blocking audit log
+  });
+}
+
+export async function fetchAppliedHackathonsFromDb(): Promise<AppliedHackathon[] | null> {
+  const token = await getFirebaseIdToken();
+  if (!token) return null;
+  const res = await fetch('/api/db/applied-hackathons', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) return null;
+  const data = (await res.json()) as {
+    schemaReady?: boolean;
+    items?: AppliedHackathon[];
+  };
+  if (!data.schemaReady) return null;
+  return Array.isArray(data.items) ? data.items : [];
+}
+
+export async function saveAppliedHackathonsToDb(items: AppliedHackathon[]): Promise<void> {
+  const token = await getFirebaseIdToken();
+  if (!token) return;
+  await fetch('/api/db/applied-hackathons', {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ items }),
+  }).catch(() => {
+    // Keep local applied hackathons resilient offline
   });
 }

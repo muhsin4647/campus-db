@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   CheckCircle2,
@@ -20,7 +20,30 @@ import {
   Moon,
   Plus,
   ChevronRight,
+  LocateFixed,
+  Loader2,
+  RotateCcw,
+  MapPin,
+  Trophy,
 } from 'lucide-react';
+import {
+  QUICK_AREA_PRESETS,
+  calculateDistanceKm,
+  fetchUserLocation,
+  getEventCoordinates,
+  getEventTimingSlotLabel,
+  matchesTimingFilter,
+  resolveEventGender,
+  resolveEventPrizeInfo,
+  searchPlaceCoordinates,
+} from './lib/geolocation.ts';
+import type {
+  GenderFilterValue,
+  LocationFilterValue,
+  PrizeFilterValue,
+  TimingFilterValue,
+  UserCoordinates,
+} from './lib/geolocation.ts';
 import {
   getBrowserNotificationPermission,
   getEventTimingStatus,
@@ -46,13 +69,23 @@ import {
 } from './lib/googleSheets.ts';
 import type { ExistingSpreadsheetInfo } from './lib/googleSheets.ts';
 import {
+  fetchAppliedHackathonsFromDb,
   fetchRemindersFromDb,
   fetchStoredEventsFromDb,
   logSheetSyncToDb,
+  saveAppliedHackathonsToDb,
   saveRemindersToDb,
   syncEventsToDb,
 } from './lib/supabaseApi.ts';
+import {
+  createAppliedFromCampusEvent,
+  loadAppliedHackathons,
+  mergeAppliedHackathons,
+  saveAppliedHackathons,
+} from './lib/appliedHackathons.ts';
 import type {
+  AppliedHackathon,
+  ApplicationStatus,
   AttendanceMode,
   CampusEvent,
   DiscoveryReport,
@@ -62,6 +95,7 @@ import type {
 import { GoogleSignInButton } from './components/GoogleSignInButton.tsx';
 import { SheetConfirmModal } from './components/SheetConfirmModal.tsx';
 import { EventDetailDrawer } from './components/EventDetailDrawer.tsx';
+import { AppliedHackathonsView } from './components/AppliedHackathonsView.tsx';
 import { DashboardBento } from './components/DashboardBento.tsx';
 import type { WorkspaceTab } from './components/DashboardBento.tsx';
 
@@ -92,6 +126,10 @@ const TAB_TITLES: Record<WorkspaceTab, { title: string; subtitle: string }> = {
   database: {
     title: 'Event Database',
     subtitle: 'Verified upcoming tech events sorted ascending for Campus Opportunities',
+  },
+  applied: {
+    title: 'My Applied Hackathons',
+    subtitle: 'Hackathons and tech opportunities you applied to from your side',
   },
   audit: {
     title: 'Source Audit',
@@ -126,7 +164,26 @@ export default function App() {
   const [presetMode, setPresetMode] = useState<PresetMode>('kochi-prioritized');
   const [searchQuery, setSearchQuery] = useState('');
   const [modeFilter, setModeFilter] = useState<'All' | AttendanceMode>('All');
+  const [prizeFilter, setPrizeFilter] = useState<PrizeFilterValue>('all');
+  const [genderFilter, setGenderFilter] = useState<GenderFilterValue>('all');
+  const [timingFilter, setTimingFilter] = useState<TimingFilterValue>('all');
+  const [locationFilter, setLocationFilter] = useState<LocationFilterValue>('all');
+  const [userLocation, setUserLocation] = useState<UserCoordinates | null>(null);
+  const [isFetchingLocation, setIsFetchingLocation] = useState(false);
+  const [locationError, setLocationError] = useState<string | null>(null);
+  const [sortByDistance, setSortByDistance] = useState(false);
+  const [appliedOnlyFilter, setAppliedOnlyFilter] = useState(false);
+  const [showAreaPicker, setShowAreaPicker] = useState(false);
+  const [areaQuery, setAreaQuery] = useState('');
+  const [areaSearchResults, setAreaSearchResults] = useState<UserCoordinates[]>([]);
+  const [isSearchingArea, setIsSearchingArea] = useState(false);
+  const [areaSearchError, setAreaSearchError] = useState<string | null>(null);
   const [inspectedEvent, setInspectedEvent] = useState<CampusEvent | null>(null);
+
+  // User's applied hackathons state (persisted locally + synced when signed in)
+  const [appliedHackathons, setAppliedHackathons] = useState<AppliedHackathon[]>(() =>
+    loadAppliedHackathons()
+  );
 
   // Source verification state (Quality Control)
   const [verifications, setVerifications] = useState<Record<string, SourceVerificationResult>>({});
@@ -154,6 +211,7 @@ export default function App() {
   );
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [showAlertsPanel, setShowAlertsPanel] = useState(false);
+  const dbSchemaReadyRef = useRef<boolean | null>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -180,7 +238,7 @@ export default function App() {
       const data = (await res.json()) as DiscoveryReport;
       setReport(data);
       setSelectedIds(selectPresetIds(data.verifiedEvents, presetMode));
-      if (user) {
+      if (user && dbSchemaReadyRef.current !== false) {
         void syncEventsToDb(data.verifiedEvents, data.excludedEvents).catch(() => {
           // Non-blocking sync when database env vars or schema are pending
         });
@@ -197,6 +255,7 @@ export default function App() {
     const bootstrapEvents = async () => {
       try {
         const stored = await fetchStoredEventsFromDb();
+        dbSchemaReadyRef.current = stored.configured ? stored.schemaReady : false;
         if (!cancelled && stored.configured && stored.schemaReady && stored.verifiedEvents.length > 0) {
           setReport({
             checkedAtIst: stored.verifiedEvents[0].checkedAt,
@@ -227,10 +286,17 @@ export default function App() {
 
   useEffect(() => {
     saveReminderPreferences(reminderPrefs);
-    if (user) {
+    if (user && dbSchemaReadyRef.current !== false) {
       void saveRemindersToDb(reminderPrefs);
     }
   }, [reminderPrefs, user]);
+
+  useEffect(() => {
+    saveAppliedHackathons(appliedHackathons);
+    if (user && dbSchemaReadyRef.current !== false) {
+      void saveAppliedHackathonsToDb(appliedHackathons);
+    }
+  }, [appliedHackathons, user]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -248,9 +314,17 @@ export default function App() {
           const found = await findExistingCampusSheet(token);
           setExistingSheet(found);
         }
-        const remoteReminders = await fetchRemindersFromDb();
-        if (remoteReminders) {
-          setReminderPrefs(remoteReminders);
+        if (dbSchemaReadyRef.current !== false) {
+          const [remoteReminders, remoteApplied] = await Promise.all([
+            fetchRemindersFromDb(),
+            fetchAppliedHackathonsFromDb(),
+          ]);
+          if (remoteReminders) {
+            setReminderPrefs(remoteReminders);
+          }
+          if (remoteApplied && remoteApplied.length > 0) {
+            setAppliedHackathons((prev) => mergeAppliedHackathons(prev, remoteApplied));
+          }
         }
       },
       () => {
@@ -272,7 +346,7 @@ export default function App() {
         setNeedsAuth(false);
         const found = await findExistingCampusSheet(result.accessToken);
         setExistingSheet(found);
-        if (report?.verifiedEvents.length) {
+        if (report?.verifiedEvents.length && dbSchemaReadyRef.current !== false) {
           void syncEventsToDb(report.verifiedEvents, report.excludedEvents).catch(() => {
             // Non-blocking sync when database env vars or schema are pending
           });
@@ -300,20 +374,221 @@ export default function App() {
       .sort((a, b) => new Date(a.startIso).getTime() - new Date(b.startIso).getTime());
   }, [allVerifiedEvents, selectedIds]);
 
+  const handleFetchNearMe = async (targetFilter?: LocationFilterValue) => {
+    setIsFetchingLocation(true);
+    setLocationError(null);
+    try {
+      const coords = await fetchUserLocation();
+      setUserLocation(coords);
+      setSortByDistance(true);
+      setShowAreaPicker(false);
+      if (targetFilter) {
+        setLocationFilter(targetFilter);
+      }
+    } catch (err: unknown) {
+      setLocationError(
+        err instanceof Error ? err.message : 'Unable to fetch your current location.'
+      );
+      setShowAreaPicker(true);
+      if (targetFilter === 'near-me-25' || targetFilter === 'near-me-100') {
+        setLocationFilter('all');
+      }
+    } finally {
+      setIsFetchingLocation(false);
+    }
+  };
+
+  const handleSelectManualLocation = (coords: UserCoordinates) => {
+    setUserLocation(coords);
+    setSortByDistance(true);
+    setLocationError(null);
+    setAreaSearchError(null);
+    setShowAreaPicker(false);
+  };
+
+  const handleSearchAreaSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = areaQuery.trim();
+    if (trimmed.length < 2) {
+      setAreaSearchError('Type at least 2 characters (e.g., Kakkanad, Kochi, Bangalore).');
+      return;
+    }
+    setIsSearchingArea(true);
+    setAreaSearchError(null);
+    try {
+      const results = await searchPlaceCoordinates(trimmed);
+      setAreaSearchResults(results);
+      if (results.length === 0) {
+        setAreaSearchError('No matching city or campus area found. Try another name.');
+      }
+    } catch (err: unknown) {
+      setAreaSearchError(
+        err instanceof Error ? err.message : 'Unable to search that area right now.'
+      );
+    } finally {
+      setIsSearchingArea(false);
+    }
+  };
+
+  const handleLocationFilterChange = (next: LocationFilterValue) => {
+    setLocationFilter(next);
+    if ((next === 'near-me-25' || next === 'near-me-100') && !userLocation) {
+      void handleFetchNearMe(next);
+    }
+  };
+
+  const handleClearLocation = () => {
+    setUserLocation(null);
+    setSortByDistance(false);
+    setLocationError(null);
+    setAreaSearchResults([]);
+    if (locationFilter === 'near-me-25' || locationFilter === 'near-me-100') {
+      setLocationFilter('all');
+    }
+  };
+
+  const appliedEventIdSet = useMemo(
+    () => new Set(appliedHackathons.map((item) => item.linkedEventId || item.id)),
+    [appliedHackathons]
+  );
+
+  const handleToggleApplyEvent = (ev: CampusEvent) => {
+    setAppliedHackathons((prev) => {
+      const exists = prev.some((item) => item.id === ev.id || item.linkedEventId === ev.id);
+      if (exists) {
+        return prev.filter((item) => item.id !== ev.id && item.linkedEventId !== ev.id);
+      }
+      return [createAppliedFromCampusEvent(ev), ...prev];
+    });
+  };
+
+  const handleAddCustomApplied = (entry: AppliedHackathon) => {
+    setAppliedHackathons((prev) => [entry, ...prev]);
+  };
+
+  const handleUpdateApplied = (id: string, patch: Partial<AppliedHackathon>) => {
+    setAppliedHackathons((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, ...patch } : item))
+    );
+  };
+
+  const handleUpdateAppliedStatus = (id: string, status: ApplicationStatus) => {
+    handleUpdateApplied(id, { status, updatedAtIso: new Date().toISOString() });
+  };
+
+  const handleRemoveApplied = (id: string) => {
+    setAppliedHackathons((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const handleResetFilters = () => {
+    setModeFilter('All');
+    setPrizeFilter('all');
+    setGenderFilter('all');
+    setTimingFilter('all');
+    setLocationFilter('all');
+    setSearchQuery('');
+    setSortByDistance(false);
+    setAppliedOnlyFilter(false);
+    setLocationError(null);
+  };
+
+  const hasActiveFilters =
+    modeFilter !== 'All' ||
+    prizeFilter !== 'all' ||
+    genderFilter !== 'all' ||
+    timingFilter !== 'all' ||
+    locationFilter !== 'all' ||
+    searchQuery.trim().length > 0 ||
+    sortByDistance ||
+    appliedOnlyFilter;
+
   const filteredEvents = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return allVerifiedEvents.filter((ev) => {
-      if (modeFilter !== 'All' && ev.mode !== modeFilter) return false;
-      if (!q) return true;
-      return (
-        ev.event.toLowerCase().includes(q) ||
-        ev.location.toLowerCase().includes(q) ||
-        ev.audience.toLowerCase().includes(q) ||
-        ev.category.toLowerCase().includes(q) ||
-        ev.organizer.toLowerCase().includes(q)
-      );
+    const enriched = allVerifiedEvents.map((ev) => {
+      const coords = getEventCoordinates(ev);
+      const distanceKm =
+        userLocation && coords
+          ? calculateDistanceKm(
+              userLocation.latitude,
+              userLocation.longitude,
+              coords.latitude,
+              coords.longitude
+            )
+          : null;
+      const prizeInfo = resolveEventPrizeInfo(ev);
+      const genderEligibility = resolveEventGender(ev);
+      const timingSlot = getEventTimingSlotLabel(ev.startIso);
+      return {
+        event: ev,
+        distanceKm,
+        prizeInfo,
+        genderEligibility,
+        timingSlot,
+      };
     });
-  }, [allVerifiedEvents, modeFilter, searchQuery]);
+
+    const filtered = enriched.filter(
+      ({ event: ev, distanceKm, prizeInfo, genderEligibility }) => {
+        if (modeFilter !== 'All' && ev.mode !== modeFilter) return false;
+        if (appliedOnlyFilter && !appliedEventIdSet.has(ev.id)) return false;
+
+        if (prizeFilter === 'has-prize' && !prizeInfo.hasPrizePool) return false;
+        if (prizeFilter === 'no-prize-listed' && prizeInfo.hasPrizePool) return false;
+
+        if (genderFilter === 'all-genders' && genderEligibility !== 'All Genders') return false;
+        if (genderFilter === 'women-diversity' && genderEligibility !== 'Women & Diversity') {
+          return false;
+        }
+
+        if (!matchesTimingFilter(ev.startIso, timingFilter, nowMs)) return false;
+
+        if (locationFilter === 'kochi-local' && !ev.isLocalKochiKerala) return false;
+        if (locationFilter === 'online' && ev.mode !== 'Online') return false;
+        if (locationFilter === 'near-me-25') {
+          if (distanceKm === null || distanceKm > 25) return false;
+        }
+        if (locationFilter === 'near-me-100') {
+          if (distanceKm === null || distanceKm > 100) return false;
+        }
+
+        if (!q) return true;
+        return (
+          ev.event.toLowerCase().includes(q) ||
+          ev.location.toLowerCase().includes(q) ||
+          ev.audience.toLowerCase().includes(q) ||
+          ev.category.toLowerCase().includes(q) ||
+          ev.organizer.toLowerCase().includes(q) ||
+          prizeInfo.label.toLowerCase().includes(q)
+        );
+      }
+    );
+
+    if (sortByDistance && userLocation) {
+      return [...filtered].sort((a, b) => {
+        if (a.distanceKm !== null && b.distanceKm !== null) {
+          return a.distanceKm - b.distanceKm;
+        }
+        if (a.distanceKm !== null) return -1;
+        if (b.distanceKm !== null) return 1;
+        return new Date(a.event.startIso).getTime() - new Date(b.event.startIso).getTime();
+      });
+    }
+
+    return filtered;
+  }, [
+    allVerifiedEvents,
+    modeFilter,
+    prizeFilter,
+    genderFilter,
+    timingFilter,
+    locationFilter,
+    searchQuery,
+    userLocation,
+    sortByDistance,
+    appliedOnlyFilter,
+    appliedEventIdSet,
+    nowMs,
+  ]);
 
   const handlePresetSwitch = (preset: PresetMode) => {
     setPresetMode(preset);
@@ -400,12 +675,14 @@ export default function App() {
         name: result.spreadsheetTitle,
         webViewLink: result.spreadsheetUrl,
       });
-      void logSheetSyncToDb({
-        spreadsheetId: result.spreadsheetId,
-        spreadsheetUrl: result.spreadsheetUrl,
-        rowCount: result.writtenRows.length,
-        syncedAtIst: result.syncedAtIst,
-      });
+      if (dbSchemaReadyRef.current !== false) {
+        void logSheetSyncToDb({
+          spreadsheetId: result.spreadsheetId,
+          spreadsheetUrl: result.spreadsheetUrl,
+          rowCount: result.writtenRows.length,
+          syncedAtIst: result.syncedAtIst,
+        });
+      }
       setIsConfirmModalOpen(false);
       setActiveTab('sheets');
     } catch (err: unknown) {
@@ -568,6 +845,14 @@ export default function App() {
       id: 'database',
       label: 'Event Database',
       icon: <CalendarDays className="h-4 w-4" aria-hidden="true" />,
+    },
+    {
+      id: 'applied',
+      label:
+        appliedHackathons.length > 0
+          ? `My Applied (${appliedHackathons.length})`
+          : 'My Applied',
+      icon: <Trophy className="h-4 w-4" aria-hidden="true" />,
     },
     {
       id: 'audit',
@@ -990,6 +1275,7 @@ export default function App() {
               autoRemindHackathonsAndMeetups={reminderPrefs.autoRemindHackathonsAndMeetups}
               remindedUpcomingCount={remindedUpcomingCount}
               active24hAlerts={active24hAlerts}
+              appliedHackathons={appliedHackathons}
               onToggleMasterReminders={handleToggleMasterReminders}
               onTogglePreset={() =>
                 handlePresetSwitch(
@@ -1005,81 +1291,388 @@ export default function App() {
           {activeTab === 'database' && (
             <section className="space-y-4">
               {/* Filter & Reminder Toolbar */}
-              <div className="flex flex-col gap-3 rounded-[24px] border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-[0_2px_12px_rgba(15,23,42,0.03)] lg:flex-row lg:items-center lg:justify-between">
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="flex items-center gap-1 rounded-full bg-[#F4F5FA] dark:bg-slate-800 p-1">
-                    {(['All', 'Offline', 'Online', 'Hybrid'] as const).map((mode) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        onClick={() => setModeFilter(mode)}
-                        className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                          modeFilter === mode
-                            ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-sm'
-                            : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                        }`}
-                      >
-                        {mode}
-                      </button>
-                    ))}
+              <div className="space-y-3 rounded-[24px] border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-[0_2px_12px_rgba(15,23,42,0.03)]">
+                <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1 rounded-full bg-[#F4F5FA] dark:bg-slate-800 p-1">
+                      {(['All', 'Offline', 'Online', 'Hybrid'] as const).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => setModeFilter(mode)}
+                          className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                            modeFilter === mode
+                              ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-sm'
+                              : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {mode}
+                        </button>
+                      ))}
+                    </div>
+
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={reminderPrefs.autoRemindHackathonsAndMeetups}
+                      onClick={handleToggleMasterReminders}
+                      className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        reminderPrefs.autoRemindHackathonsAndMeetups
+                          ? 'border-[#6561F5] bg-[#6561F5] text-white hover:bg-[#5550E6]'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-[#6561F5]/40'
+                      }`}
+                    >
+                      {reminderPrefs.autoRemindHackathonsAndMeetups ? (
+                        <Bell className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : (
+                        <BellOff className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>
+                        24h Hackathon &amp; Meetup Alerts:{' '}
+                        {reminderPrefs.autoRemindHackathonsAndMeetups ? 'On' : 'Off'}
+                      </span>
+                      {remindedUpcomingCount > 0 && (
+                        <span className="font-mono text-[11px] tabular-nums opacity-90">
+                          ({remindedUpcomingCount})
+                        </span>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={appliedOnlyFilter}
+                      onClick={() => setAppliedOnlyFilter((prev) => !prev)}
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        appliedOnlyFilter
+                          ? 'border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-[#6561F5]/40'
+                      }`}
+                    >
+                      <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Applied From My Side ({appliedHackathons.length})</span>
+                    </button>
                   </div>
 
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={reminderPrefs.autoRemindHackathonsAndMeetups}
-                    onClick={handleToggleMasterReminders}
-                    className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                      reminderPrefs.autoRemindHackathonsAndMeetups
-                        ? 'border-[#6561F5] bg-[#6561F5] text-white hover:bg-[#5550E6]'
-                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-[#6561F5]/40'
-                    }`}
-                  >
-                    {reminderPrefs.autoRemindHackathonsAndMeetups ? (
-                      <Bell className="h-3.5 w-3.5" aria-hidden="true" />
-                    ) : (
-                      <BellOff className="h-3.5 w-3.5" aria-hidden="true" />
-                    )}
-                    <span>
-                      24h Hackathon &amp; Meetup Alerts:{' '}
-                      {reminderPrefs.autoRemindHackathonsAndMeetups ? 'On' : 'Off'}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400 mr-1">
+                      <Filter className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Top 5 preset:</span>
                     </span>
-                    {remindedUpcomingCount > 0 && (
-                      <span className="font-mono text-[11px] tabular-nums opacity-90">
-                        ({remindedUpcomingCount})
-                      </span>
-                    )}
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => handlePresetSwitch('kochi-prioritized')}
+                      className={`rounded-full border px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                        presetMode === 'kochi-prioritized'
+                          ? 'border-[#6561F5] bg-[#EFEFFE] dark:bg-indigo-950/60 text-[#5B55EC] dark:text-indigo-200'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      Kochi-Prioritized 5
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handlePresetSwitch('chronological')}
+                      className={`rounded-full border px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                        presetMode === 'chronological'
+                          ? 'border-[#6561F5] bg-[#EFEFFE] dark:bg-indigo-950/60 text-[#5B55EC] dark:text-indigo-200'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      Strict Next 5 Dates
+                    </button>
+                  </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400 mr-1">
-                    <Filter className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Top 5 preset:</span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => handlePresetSwitch('kochi-prioritized')}
-                    className={`rounded-full border px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-                      presetMode === 'kochi-prioritized'
-                        ? 'border-[#6561F5] bg-[#EFEFFE] dark:bg-indigo-950/60 text-[#5B55EC] dark:text-indigo-200'
-                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50'
-                    }`}
-                  >
-                    Kochi-Prioritized 5
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handlePresetSwitch('chronological')}
-                    className={`rounded-full border px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-                      presetMode === 'chronological'
-                        ? 'border-[#6561F5] bg-[#EFEFFE] dark:bg-indigo-950/60 text-[#5B55EC] dark:text-indigo-200'
-                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50'
-                    }`}
-                  >
-                    Strict Next 5 Dates
-                  </button>
+                {/* Multi-Criteria Attribute & Geolocation Filter Row */}
+                <div className="flex flex-wrap items-center gap-2.5 border-t border-slate-100 dark:border-slate-800 pt-3">
+                  <label className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-slate-700 bg-[#FAFBFD] dark:bg-slate-800/80 px-3 py-1.5 text-xs text-slate-600 dark:text-slate-300">
+                    <span className="font-medium text-slate-500 dark:text-slate-400">
+                      Prize Pool:
+                    </span>
+                    <select
+                      aria-label="Filter by prize pool"
+                      value={prizeFilter}
+                      onChange={(e) => setPrizeFilter(e.target.value as PrizeFilterValue)}
+                      className="bg-transparent font-medium text-slate-900 dark:text-slate-100 focus:outline-none cursor-pointer"
+                    >
+                      <option value="all" className="bg-white dark:bg-slate-900">
+                        All Events
+                      </option>
+                      <option value="has-prize" className="bg-white dark:bg-slate-900">
+                        Has Prize Pool
+                      </option>
+                      <option value="no-prize-listed" className="bg-white dark:bg-slate-900">
+                        No Prize Listed
+                      </option>
+                    </select>
+                  </label>
+
+                  <label className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-slate-700 bg-[#FAFBFD] dark:bg-slate-800/80 px-3 py-1.5 text-xs text-slate-600 dark:text-slate-300">
+                    <span className="font-medium text-slate-500 dark:text-slate-400">
+                      Gender:
+                    </span>
+                    <select
+                      aria-label="Filter by gender eligibility"
+                      value={genderFilter}
+                      onChange={(e) => setGenderFilter(e.target.value as GenderFilterValue)}
+                      className="bg-transparent font-medium text-slate-900 dark:text-slate-100 focus:outline-none cursor-pointer"
+                    >
+                      <option value="all" className="bg-white dark:bg-slate-900">
+                        All
+                      </option>
+                      <option value="all-genders" className="bg-white dark:bg-slate-900">
+                        All Genders / Open
+                      </option>
+                      <option value="women-diversity" className="bg-white dark:bg-slate-900">
+                        Women &amp; Diversity
+                      </option>
+                    </select>
+                  </label>
+
+                  <label className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-slate-700 bg-[#FAFBFD] dark:bg-slate-800/80 px-3 py-1.5 text-xs text-slate-600 dark:text-slate-300">
+                    <span className="font-medium text-slate-500 dark:text-slate-400">
+                      Timing:
+                    </span>
+                    <select
+                      aria-label="Filter by timing"
+                      value={timingFilter}
+                      onChange={(e) => setTimingFilter(e.target.value as TimingFilterValue)}
+                      className="bg-transparent font-medium text-slate-900 dark:text-slate-100 focus:outline-none cursor-pointer"
+                    >
+                      <option value="all" className="bg-white dark:bg-slate-900">
+                        Any Time
+                      </option>
+                      <option value="next24h" className="bg-white dark:bg-slate-900">
+                        Next 24 Hours
+                      </option>
+                      <option value="week" className="bg-white dark:bg-slate-900">
+                        This Week (7d)
+                      </option>
+                      <option value="month" className="bg-white dark:bg-slate-900">
+                        This Month (30d)
+                      </option>
+                      <option value="morning" className="bg-white dark:bg-slate-900">
+                        Morning (Before 12 PM IST)
+                      </option>
+                      <option value="afternoon" className="bg-white dark:bg-slate-900">
+                        Afternoon (12–5 PM IST)
+                      </option>
+                      <option value="evening" className="bg-white dark:bg-slate-900">
+                        Evening (5 PM+ IST)
+                      </option>
+                    </select>
+                  </label>
+
+                  <label className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-slate-700 bg-[#FAFBFD] dark:bg-slate-800/80 px-3 py-1.5 text-xs text-slate-600 dark:text-slate-300">
+                    <span className="font-medium text-slate-500 dark:text-slate-400">
+                      Location:
+                    </span>
+                    <select
+                      aria-label="Filter by location"
+                      value={locationFilter}
+                      onChange={(e) =>
+                        handleLocationFilterChange(e.target.value as LocationFilterValue)
+                      }
+                      className="bg-transparent font-medium text-slate-900 dark:text-slate-100 focus:outline-none cursor-pointer"
+                    >
+                      <option value="all" className="bg-white dark:bg-slate-900">
+                        All Locations
+                      </option>
+                      <option value="kochi-local" className="bg-white dark:bg-slate-900">
+                        Kochi &amp; Kerala Venues
+                      </option>
+                      <option value="online" className="bg-white dark:bg-slate-900">
+                        Online / Virtual
+                      </option>
+                      <option value="near-me-25" className="bg-white dark:bg-slate-900">
+                        Near Me (Within 25 km)
+                      </option>
+                      <option value="near-me-100" className="bg-white dark:bg-slate-900">
+                        Near Me (Within 100 km)
+                      </option>
+                    </select>
+                  </label>
+
+                  <div className="flex flex-wrap items-center gap-2 lg:ml-auto">
+                    <button
+                      type="button"
+                      onClick={() => void handleFetchNearMe()}
+                      disabled={isFetchingLocation}
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        userLocation
+                          ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100/80'
+                          : 'border-[#6561F5]/35 bg-[#EFEFFE] dark:bg-indigo-950/60 text-[#5B55EC] dark:text-indigo-200 hover:bg-[#6561F5] hover:text-white'
+                      }`}
+                    >
+                      {isFetchingLocation ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <LocateFixed className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>
+                        {isFetchingLocation
+                          ? 'Locating...'
+                          : userLocation
+                            ? `Near Me: ${userLocation.label}${userLocation.source === 'ip' ? ' (approx)' : ''}`
+                            : 'Use Near Me Location'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowAreaPicker((prev) => !prev)}
+                      aria-expanded={showAreaPicker}
+                      className={`inline-flex items-center gap-1 rounded-full border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                        showAreaPicker
+                          ? 'border-[#6561F5] bg-[#EFEFFE] dark:bg-indigo-950/60 text-[#5B55EC] dark:text-indigo-200'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      <MapPin className="h-3 w-3" aria-hidden="true" />
+                      <span>Set Area</span>
+                    </button>
+
+                    {userLocation && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setSortByDistance((prev) => !prev)}
+                          aria-pressed={sortByDistance}
+                          className={`inline-flex items-center gap-1 rounded-full border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                            sortByDistance
+                              ? 'border-[#6561F5] bg-[#6561F5] text-white'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200'
+                          }`}
+                        >
+                          <MapPin className="h-3 w-3" aria-hidden="true" />
+                          <span>Sort Nearest</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleClearLocation}
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          aria-label="Clear detected user location"
+                          title="Clear detected location"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </>
+                    )}
+
+                    {hasActiveFilters && (
+                      <button
+                        type="button"
+                        onClick={handleResetFilters}
+                        className="inline-flex items-center gap-1 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
+                      >
+                        <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                        <span>Reset</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
+
+                {showAreaPicker && (
+                  <div className="space-y-2.5 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-[#FAFBFD] dark:bg-slate-800/50 p-3">
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                      <form
+                        onSubmit={handleSearchAreaSubmit}
+                        className="flex flex-1 items-center gap-2"
+                      >
+                        <div className="relative flex-1 max-w-sm">
+                          <Search
+                            className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                            aria-hidden="true"
+                          />
+                          <input
+                            type="text"
+                            value={areaQuery}
+                            onChange={(e) => setAreaQuery(e.target.value)}
+                            placeholder="Search city or campus area (e.g. Kakkanad, CUSAT)..."
+                            aria-label="Search city or area for Near Me distance"
+                            className="w-full rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 py-1.5 pl-8 pr-3 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-[#6561F5] focus:outline-none"
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={isSearchingArea}
+                          className="rounded-full bg-[#6561F5] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#5550E6] disabled:opacity-60 whitespace-nowrap shrink-0"
+                        >
+                          {isSearchingArea ? 'Searching...' : 'Find Area'}
+                        </button>
+                      </form>
+                      <button
+                        type="button"
+                        onClick={() => setShowAreaPicker(false)}
+                        className="self-end sm:self-auto text-xs text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+                      >
+                        Close
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mr-1">
+                        Quick Kerala areas:
+                      </span>
+                      {QUICK_AREA_PRESETS.map((preset) => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => handleSelectManualLocation(preset)}
+                          className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                            userLocation?.label === preset.label
+                              ? 'border-[#6561F5] bg-[#EFEFFE] dark:bg-indigo-950/60 text-[#5B55EC] dark:text-indigo-200'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-[#6561F5]/50'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {areaSearchError && (
+                      <div className="text-xs text-amber-700 dark:text-amber-300">
+                        {areaSearchError}
+                      </div>
+                    )}
+
+                    {areaSearchResults.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-200/70 dark:border-slate-700/70">
+                        <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mr-1">
+                          Select match:
+                        </span>
+                        {areaSearchResults.map((match, idx) => (
+                          <button
+                            key={`${match.label}-${idx}`}
+                            type="button"
+                            onClick={() => handleSelectManualLocation(match)}
+                            className="rounded-full border border-[#6561F5]/40 bg-white dark:bg-slate-900 px-3 py-1 text-[11px] font-medium text-[#5B55EC] dark:text-indigo-200 hover:bg-[#EFEFFE] dark:hover:bg-indigo-950/60"
+                          >
+                            {match.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {locationError && (
+                  <div
+                    role="alert"
+                    className="flex items-center justify-between gap-2 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-200"
+                  >
+                    <span>{locationError}</span>
+                    <button
+                      type="button"
+                      onClick={() => setLocationError(null)}
+                      className="text-amber-700 dark:text-amber-300 hover:opacity-75"
+                      aria-label="Dismiss location notice"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* 7-Column Event Database Table */}
@@ -1118,7 +1711,7 @@ export default function App() {
                         <th className="min-w-[140px] px-4 py-3 font-medium">Registration URL</th>
                         <th className="min-w-[140px] px-4 py-3 font-medium">Source URL</th>
                         <th className="min-w-[175px] px-4 py-3 font-medium">Checked at</th>
-                        <th className="min-w-[145px] px-4 py-3 font-medium">24h Reminder</th>
+                        <th className="min-w-[175px] px-4 py-3 font-medium">Reminder &amp; Applied</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1144,59 +1737,74 @@ export default function App() {
                       )}
 
                       {!isLoadingEvents &&
-                        filteredEvents.map((ev) => {
-                          const isSelected = selectedIds.includes(ev.id);
-                          const exportIndex = selectedEventsSorted.findIndex((s) => s.id === ev.id);
-                          const reminded = isEventReminded(ev);
-                          const timing = getEventTimingStatus(ev, nowMs);
-                          return (
-                            <tr
-                              key={ev.id}
-                              className={`transition-colors hover:bg-slate-50/80 dark:hover:bg-slate-800/40 ${
-                                isSelected ? 'bg-[#EFEFFE]/45 dark:bg-indigo-950/20' : ''
-                              }`}
-                            >
-                              <td className="px-4 py-3.5 align-top">
-                                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                                  <input
-                                    type="checkbox"
-                                    checked={isSelected}
-                                    onChange={() => toggleSelectEvent(ev.id)}
-                                    className="h-4 w-4 rounded border-slate-300 text-[#6561F5] focus:ring-[#6561F5]"
-                                    aria-label={`Include ${ev.event} in Google Sheet`}
-                                  />
-                                  {exportIndex >= 0 && (
-                                    <span className="font-mono text-[11px] tabular-nums text-[#6561F5] dark:text-indigo-300 font-semibold">
-                                      {exportIndex + 1}
-                                    </span>
+                        filteredEvents.map(
+                          ({
+                            event: ev,
+                            distanceKm,
+                            prizeInfo,
+                            genderEligibility,
+                            timingSlot,
+                          }) => {
+                            const isSelected = selectedIds.includes(ev.id);
+                            const exportIndex = selectedEventsSorted.findIndex(
+                              (s) => s.id === ev.id
+                            );
+                            const reminded = isEventReminded(ev);
+                            const timing = getEventTimingStatus(ev, nowMs);
+                            return (
+                              <tr
+                                key={ev.id}
+                                className={`transition-colors hover:bg-slate-50/80 dark:hover:bg-slate-800/40 ${
+                                  isSelected ? 'bg-[#EFEFFE]/45 dark:bg-indigo-950/20' : ''
+                                }`}
+                              >
+                                <td className="px-4 py-3.5 align-top">
+                                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={isSelected}
+                                      onChange={() => toggleSelectEvent(ev.id)}
+                                      className="h-4 w-4 rounded border-slate-300 text-[#6561F5] focus:ring-[#6561F5]"
+                                      aria-label={`Include ${ev.event} in Google Sheet`}
+                                    />
+                                    {exportIndex >= 0 && (
+                                      <span className="font-mono text-[11px] tabular-nums text-[#6561F5] dark:text-indigo-300 font-semibold">
+                                        {exportIndex + 1}
+                                      </span>
+                                    )}
+                                  </label>
+                                </td>
+
+                                <td className="px-4 py-3.5 align-top">
+                                  <button
+                                    type="button"
+                                    onClick={() => setInspectedEvent(ev)}
+                                    className="text-left font-semibold text-slate-900 dark:text-slate-100 hover:text-[#6561F5] hover:underline"
+                                  >
+                                    {ev.event}
+                                  </button>
+                                  <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                                    {ev.category} · {timingSlot} IST · {prizeInfo.label} ·{' '}
+                                    {genderEligibility}
+                                  </div>
+                                </td>
+
+                                <td className="px-4 py-3.5 align-top font-mono text-[11px] tabular-nums text-slate-800 dark:text-slate-200">
+                                  {ev.dateTimeDisplay}
+                                </td>
+
+                                <td className="px-4 py-3.5 align-top text-slate-700 dark:text-slate-300">
+                                  <div>{ev.location}</div>
+                                  {distanceKm !== null && (
+                                    <div className="mt-1 font-mono text-[11px] tabular-nums text-[#5B55EC] dark:text-indigo-300">
+                                      {distanceKm} km from you
+                                    </div>
                                   )}
-                                </label>
-                              </td>
+                                </td>
 
-                              <td className="px-4 py-3.5 align-top">
-                                <button
-                                  type="button"
-                                  onClick={() => setInspectedEvent(ev)}
-                                  className="text-left font-semibold text-slate-900 dark:text-slate-100 hover:text-[#6561F5] hover:underline"
-                                >
-                                  {ev.event}
-                                </button>
-                                <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                                  {ev.category} · {ev.registrationStatus} · {ev.priceDisplay}
-                                </div>
-                              </td>
-
-                              <td className="px-4 py-3.5 align-top font-mono text-[11px] tabular-nums text-slate-800 dark:text-slate-200">
-                                {ev.dateTimeDisplay}
-                              </td>
-
-                              <td className="px-4 py-3.5 align-top text-slate-700 dark:text-slate-300">
-                                {ev.location}
-                              </td>
-
-                              <td className="px-4 py-3.5 align-top text-slate-700 dark:text-slate-300">
-                                {ev.audience}
-                              </td>
+                                <td className="px-4 py-3.5 align-top text-slate-700 dark:text-slate-300">
+                                  {ev.audience}
+                                </td>
 
                               <td className="px-4 py-3.5 align-top">
                                 <a
@@ -1250,23 +1858,52 @@ export default function App() {
                                     )}
                                     <span>{reminded ? 'Alert On' : 'Remind 24h'}</span>
                                   </button>
-                                  {reminded && timing.isUpcoming && (
-                                    <div className="font-mono text-[10px] tabular-nums text-slate-500 dark:text-slate-400">
-                                      {timing.isWithin24Hours
-                                        ? `Alert active · ${timing.countdownLabel}`
-                                        : `24h prior (${timing.countdownLabel})`}
-                                    </div>
-                                  )}
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })}
+                                    {reminded && timing.isUpcoming && (
+                                      <div className="font-mono text-[10px] tabular-nums text-slate-500 dark:text-slate-400">
+                                        {timing.isWithin24Hours
+                                          ? `Alert active · ${timing.countdownLabel}`
+                                          : `24h prior (${timing.countdownLabel})`}
+                                      </div>
+                                    )}
+                                    <button
+                                      type="button"
+                                      role="switch"
+                                      aria-checked={appliedEventIdSet.has(ev.id)}
+                                      onClick={() => handleToggleApplyEvent(ev)}
+                                      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                                        appliedEventIdSet.has(ev.id)
+                                          ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100/80'
+                                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:border-[#6561F5]/40'
+                                      }`}
+                                    >
+                                      <Trophy className="h-3 w-3" aria-hidden="true" />
+                                      <span>
+                                        {appliedEventIdSet.has(ev.id) ? 'Applied' : 'Mark Applied'}
+                                      </span>
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
                     </tbody>
                   </table>
                 </div>
               </div>
             </section>
+          )}
+
+          {/* TAB 1B: MY APPLIED HACKATHONS */}
+          {activeTab === 'applied' && (
+            <AppliedHackathonsView
+              appliedHackathons={appliedHackathons}
+              liveEvents={allVerifiedEvents}
+              onAddCustomApplied={handleAddCustomApplied}
+              onUpdateApplied={handleUpdateApplied}
+              onRemoveApplied={handleRemoveApplied}
+              onToggleApplyFromEvent={handleToggleApplyEvent}
+              onInspectEvent={setInspectedEvent}
+            />
           )}
 
           {/* TAB 2: SOURCE AUDIT */}
@@ -1670,7 +2307,17 @@ export default function App() {
         verificationResult={inspectedEvent ? verifications[inspectedEvent.id] : undefined}
         isVerifying={Boolean(inspectedEvent && verifyingId === inspectedEvent.id)}
         isReminded={Boolean(inspectedEvent && isEventReminded(inspectedEvent))}
+        appliedRecord={
+          inspectedEvent
+            ? appliedHackathons.find(
+                (item) =>
+                  item.id === inspectedEvent.id || item.linkedEventId === inspectedEvent.id
+              ) ?? null
+            : null
+        }
         onToggleReminder={handleToggleSingleReminder}
+        onToggleApplied={handleToggleApplyEvent}
+        onUpdateAppliedStatus={handleUpdateAppliedStatus}
         onVerify={verifySingleEvent}
         onClose={() => setInspectedEvent(null)}
       />

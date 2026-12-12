@@ -1,14 +1,36 @@
 import React from 'react';
-import { X, ExternalLink, CheckCircle2, RefreshCw, Bell, BellOff } from 'lucide-react';
-import type { CampusEvent, SourceVerificationResult } from '../types/events.ts';
+import {
+  X,
+  ExternalLink,
+  CheckCircle2,
+  RefreshCw,
+  Bell,
+  BellOff,
+  Trophy,
+} from 'lucide-react';
+import type {
+  AppliedHackathon,
+  ApplicationStatus,
+  CampusEvent,
+  SourceVerificationResult,
+} from '../types/events.ts';
 import { getEventTimingStatus } from '../lib/reminders.ts';
+import { APPLICATION_STATUS_OPTIONS } from '../lib/appliedHackathons.ts';
+import {
+  getEventTimingSlotLabel,
+  resolveEventGender,
+  resolveEventPrizeInfo,
+} from '../lib/geolocation.ts';
 
 interface EventDetailDrawerProps {
   event: CampusEvent | null;
   verificationResult?: SourceVerificationResult;
   isVerifying: boolean;
   isReminded: boolean;
+  appliedRecord: AppliedHackathon | null;
   onToggleReminder: (event: CampusEvent) => void;
+  onToggleApplied: (event: CampusEvent) => void;
+  onUpdateAppliedStatus: (id: string, status: ApplicationStatus) => void;
   onVerify: (event: CampusEvent) => void;
   onClose: () => void;
 }
@@ -18,13 +40,19 @@ export const EventDetailDrawer: React.FC<EventDetailDrawerProps> = ({
   verificationResult,
   isVerifying,
   isReminded,
+  appliedRecord,
   onToggleReminder,
+  onToggleApplied,
+  onUpdateAppliedStatus,
   onVerify,
   onClose,
 }) => {
   if (!event) return null;
 
   const timing = getEventTimingStatus(event);
+  const prizeInfo = resolveEventPrizeInfo(event);
+  const genderEligibility = resolveEventGender(event);
+  const timingSlot = getEventTimingSlotLabel(event.startIso);
 
   return (
     <div
@@ -94,6 +122,50 @@ export const EventDetailDrawer: React.FC<EventDetailDrawerProps> = ({
             </button>
           </div>
 
+          <div className="flex items-center justify-between gap-4 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-[#FAFBFD] dark:bg-slate-800/40 px-4 py-3.5">
+            <div>
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                My Application Tracker
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                {appliedRecord
+                  ? `Marked ${appliedRecord.status} · ${appliedRecord.appliedAtIst}`
+                  : 'Track this opportunity in My Applied Hackathons'}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {appliedRecord && (
+                <select
+                  aria-label="Update application status"
+                  value={appliedRecord.status}
+                  onChange={(e) =>
+                    onUpdateAppliedStatus(appliedRecord.id, e.target.value as ApplicationStatus)
+                  }
+                  className="rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-200 focus:border-[#6561F5] focus:outline-none cursor-pointer"
+                >
+                  {APPLICATION_STATUS_OPTIONS.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                type="button"
+                onClick={() => onToggleApplied(event)}
+                aria-pressed={Boolean(appliedRecord)}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  appliedRecord
+                    ? 'border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100/80'
+                    : 'border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:border-[#6561F5]/50'
+                }`}
+              >
+                <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{appliedRecord ? 'Applied' : 'Mark Applied'}</span>
+              </button>
+            </div>
+          </div>
+
           <dl className="space-y-4">
             <div>
               <dt className="text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -114,6 +186,24 @@ export const EventDetailDrawer: React.FC<EventDetailDrawerProps> = ({
             <div>
               <dt className="text-xs font-medium text-slate-500 dark:text-slate-400">Organizer</dt>
               <dd className="mt-1 text-slate-900 dark:text-slate-100">{event.organizer}</dd>
+            </div>
+            <div>
+              <dt className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                Timing Window (IST)
+              </dt>
+              <dd className="mt-1 text-slate-900 dark:text-slate-100">{timingSlot}</dd>
+            </div>
+            <div>
+              <dt className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                Prize Pool
+              </dt>
+              <dd className="mt-1 text-slate-900 dark:text-slate-100">{prizeInfo.label}</dd>
+            </div>
+            <div>
+              <dt className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                Gender Eligibility
+              </dt>
+              <dd className="mt-1 text-slate-900 dark:text-slate-100">{genderEligibility}</dd>
             </div>
             <div>
               <dt className="text-xs font-medium text-slate-500 dark:text-slate-400">

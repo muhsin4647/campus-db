@@ -106,6 +106,10 @@ interface JsonLdEvent {
   location?: {
     name?: string;
     url?: string;
+    geo?: {
+      latitude?: number | string;
+      longitude?: number | string;
+    };
     address?: {
       streetAddress?: string;
       addressLocality?: string;
@@ -164,6 +168,8 @@ function parseLumaNextData(html: string): {
   isFree?: boolean;
   registrationClosed?: boolean;
   fullAddress?: string;
+  latitude?: number | null;
+  longitude?: number | null;
 } | null {
   const match = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
   if (!match) return null;
@@ -176,6 +182,9 @@ function parseLumaNextData(html: string): {
       html.includes('Registration Closed') ||
       html.includes('Event Full') ||
       html.includes('isn’t accepting registrations');
+    const coord = ev?.coordinate || ev?.geo_address_info;
+    const lat = typeof coord?.latitude === 'number' ? coord.latitude : null;
+    const lng = typeof coord?.longitude === 'number' ? coord.longitude : null;
     return {
       name: ev?.name,
       startAt: ev?.start_at,
@@ -185,6 +194,8 @@ function parseLumaNextData(html: string): {
       isFree: Boolean(ticket?.is_free),
       registrationClosed: soldOutOrClosed,
       fullAddress: ev?.geo_address_info?.full_address,
+      latitude: lat,
+      longitude: lng,
     };
   } catch {
     return null;
@@ -331,6 +342,20 @@ async function discoverLiveEvents(): Promise<DiscoveryReport> {
       let verifiedEnd = item.endDate;
       const verifiedLocation = item.location?.name || 'Unknown';
       let verificationNotes = 'Verified upcoming and open on source & registration page.';
+      let detectedLat: number | null =
+        item.location?.geo?.latitude !== undefined && item.location?.geo?.latitude !== null
+          ? Number(item.location.geo.latitude)
+          : null;
+      let detectedLng: number | null =
+        item.location?.geo?.longitude !== undefined && item.location?.geo?.longitude !== null
+          ? Number(item.location.geo.longitude)
+          : null;
+      if (Number.isNaN(detectedLat) || Number.isNaN(detectedLng)) {
+        detectedLat = null;
+        detectedLng = null;
+      }
+      let unstopPrizeDisplay: string | null = null;
+      let unstopHasPrize = false;
 
       if (regUrl.includes('lu.ma') || regUrl.includes('luma.com')) {
         const lumaRes = await fetchTextWithTimeout(regUrl);
@@ -353,6 +378,10 @@ async function discoverLiveEvents(): Promise<DiscoveryReport> {
           }
           if (luma?.startAt) verifiedStart = luma.startAt;
           if (luma?.endAt) verifiedEnd = luma.endAt;
+          if (typeof luma?.latitude === 'number' && typeof luma?.longitude === 'number') {
+            detectedLat = luma.latitude;
+            detectedLng = luma.longitude;
+          }
           if (luma?.requireApproval) {
             regStatus = 'Open (Approval Required)';
             verificationNotes = `Verified on Luma: registration open (host approval required${
@@ -370,7 +399,8 @@ async function discoverLiveEvents(): Promise<DiscoveryReport> {
           if (unRes.ok) {
             try {
               const uj = JSON.parse(unRes.text);
-              const regState = uj?.data?.competition?.regnRequirements?.reg_status;
+              const comp = uj?.data?.competition;
+              const regState = comp?.regnRequirements?.reg_status;
               if (regState && regState !== 'STARTED') {
                 excludedEvents.push({
                   id: normalizedKey,
@@ -383,6 +413,18 @@ async function discoverLiveEvents(): Promise<DiscoveryReport> {
                   checkedAt: checkedAtIst,
                 });
                 return;
+              }
+              const prizes = Array.isArray(comp?.prizes) ? comp.prizes : [];
+              const totalCash = prizes.reduce(
+                (acc: number, p: { cash?: number | string }) => acc + (Number(p?.cash) || 0),
+                0
+              );
+              if (totalCash > 0) {
+                unstopHasPrize = true;
+                unstopPrizeDisplay = `₹${totalCash.toLocaleString('en-IN')} prize pool`;
+              } else if (prizes.length > 0) {
+                unstopHasPrize = true;
+                unstopPrizeDisplay = 'Prizes & certificates listed';
               }
               verificationNotes = 'Verified on Unstop API: registration active (STARTED).';
             } catch {
@@ -476,6 +518,44 @@ async function discoverLiveEvents(): Promise<DiscoveryReport> {
         category = 'Startup & Innovation Event';
       }
 
+      let finalLat: number | null = detectedLat;
+      let finalLng: number | null = detectedLng;
+      if (mode !== 'Online' && (finalLat === null || finalLng === null)) {
+        const locLower = locationDisplay.toLowerCase();
+        if (locLower.includes('rajagiri') || locLower.includes('kakkanad')) {
+          finalLat = 10.0545;
+          finalLng = 76.3578;
+        } else if (locLower.includes('novotel') || locLower.includes('infopark')) {
+          finalLat = 10.0088;
+          finalLng = 76.3616;
+        } else if (locLower.includes('muthoot') || locLower.includes('varikoli')) {
+          finalLat = 9.9649;
+          finalLng = 76.4084;
+        } else {
+          finalLat = 9.9816;
+          finalLng = 76.2999;
+        }
+      }
+
+      const combinedText = `${name} ${item.description || ''} ${audience}`.toLowerCase();
+      const prizeMatch = (item.description || '').match(/(?:prize(?:\s+pool)?|worth|cash)\s*(?:of|:)?\s*(₹\s?[\d,]+(?:\s?[kKlL])?|INR\s?[\d,]+|\$\s?[\d,]+)/i);
+      const hasPrizePool =
+        unstopHasPrize ||
+        Boolean(prizeMatch) ||
+        combinedText.includes('prize pool') ||
+        combinedText.includes('cash prize');
+      const prizePoolDisplay =
+        unstopPrizeDisplay ||
+        (prizeMatch ? `${prizeMatch[1]} prize pool` : hasPrizePool ? 'Prize pool listed on page' : 'Not specified');
+
+      const genderEligibility =
+        combinedText.includes('women only') ||
+        combinedText.includes('women in tech') ||
+        combinedText.includes('female only') ||
+        combinedText.includes('girls only')
+          ? 'Women & Diversity'
+          : 'All Genders';
+
       verifiedEvents.push({
         id: normalizedKey,
         event: name,
@@ -496,6 +576,11 @@ async function discoverLiveEvents(): Promise<DiscoveryReport> {
         priorityRank: isLocal ? (isMultiMonthSeries ? 2 : 1) : 3,
         verificationNotes,
         priceDisplay: item.isAccessibleForFree || item.offers?.price === '0' ? 'Free' : item.offers?.price ? `₹${item.offers.price}` : 'Check registration page',
+        hasPrizePool,
+        prizePoolDisplay,
+        genderEligibility,
+        latitude: mode === 'Online' ? null : finalLat,
+        longitude: mode === 'Online' ? null : finalLng,
       });
     })
   );
@@ -525,6 +610,11 @@ async function discoverLiveEvents(): Promise<DiscoveryReport> {
       priorityRank: 1,
       verificationNotes: 'Verified on official Global AI Community event & registration page.',
       priceDisplay: 'Free (RSVP required)',
+      hasPrizePool: false,
+      prizePoolDisplay: 'Not specified',
+      genderEligibility: 'All Genders',
+      latitude: 10.0082,
+      longitude: 76.3652,
     });
   }
 
@@ -623,6 +713,15 @@ app.post('/api/events/verify-source', async (req, res) => {
   res.json(result);
 });
 
+function isMissingTableError(error: { code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false;
+  return (
+    error.code === '42P01' ||
+    error.code === 'PGRST205' ||
+    Boolean(error.message && error.message.includes('schema cache'))
+  );
+}
+
 // Supabase Database Proxy Routes
 app.get('/api/db/events', async (_req, res) => {
   const supabase = getSupabaseServerClient();
@@ -651,14 +750,13 @@ app.get('/api/db/events', async (_req, res) => {
     ]);
 
     if (eventsRes.error || excludedRes.error) {
-      const code = eventsRes.error?.code || excludedRes.error?.code;
-      if (code === '42P01' || code === 'PGRST205') {
+      if (isMissingTableError(eventsRes.error) || isMissingTableError(excludedRes.error)) {
         res.json({
           configured: true,
           schemaReady: false,
           verifiedEvents: [],
           excludedEvents: [],
-          message: 'Run /supabase/schema.sql in your Supabase SQL Editor to initialize tables.',
+          message: 'Run supabase/schema.sql in your Supabase SQL Editor to initialize tables.',
         });
         return;
       }
@@ -721,8 +819,11 @@ app.post('/api/db/events/sync', async (req, res) => {
 
   const supabase = getSupabaseServerClient();
   if (!supabase || !isSupabaseConfigured()) {
-    res.status(503).json({
-      error: 'Database credentials are not configured in server environment secrets.',
+    res.json({
+      configured: false,
+      schemaReady: false,
+      syncedCount: 0,
+      excludedCount: 0,
     });
     return;
   }
@@ -797,6 +898,10 @@ app.post('/api/db/events/sync', async (req, res) => {
         .from('campus_events')
         .upsert(cleanEvents, { onConflict: 'id' });
       if (error) {
+        if (isMissingTableError(error)) {
+          res.json({ configured: true, schemaReady: false, syncedCount: 0, excludedCount: 0 });
+          return;
+        }
         console.error('Supabase campus_events upsert failed:', error.message);
         res.status(500).json({ error: 'Unable to save verified events to database.' });
         return;
@@ -808,6 +913,10 @@ app.post('/api/db/events/sync', async (req, res) => {
         .from('excluded_events')
         .upsert(cleanExcluded, { onConflict: 'id' });
       if (error) {
+        if (isMissingTableError(error)) {
+          res.json({ configured: true, schemaReady: false, syncedCount: 0, excludedCount: 0 });
+          return;
+        }
         console.error('Supabase excluded_events upsert failed:', error.message);
         res.status(500).json({ error: 'Unable to save audit exclusions to database.' });
         return;
@@ -816,6 +925,7 @@ app.post('/api/db/events/sync', async (req, res) => {
 
     res.json({
       configured: true,
+      schemaReady: true,
       syncedCount: cleanEvents.length,
       excludedCount: cleanExcluded.length,
     });
@@ -834,7 +944,7 @@ app.get('/api/db/reminders', async (req, res) => {
 
   const supabase = getSupabaseServerClient();
   if (!supabase) {
-    res.json({ configured: false, preferences: null });
+    res.json({ configured: false, schemaReady: false, preferences: null });
     return;
   }
 
@@ -848,18 +958,23 @@ app.get('/api/db/reminders', async (req, res) => {
       .maybeSingle();
 
     if (error) {
+      if (isMissingTableError(error)) {
+        res.json({ configured: true, schemaReady: false, preferences: null });
+        return;
+      }
       console.error('Supabase reminders read failed:', error.message);
       res.status(500).json({ error: 'Unable to load reminder preferences.' });
       return;
     }
 
     if (!data) {
-      res.json({ configured: true, preferences: null });
+      res.json({ configured: true, schemaReady: true, preferences: null });
       return;
     }
 
     res.json({
       configured: true,
+      schemaReady: true,
       preferences: {
         autoRemindHackathonsAndMeetups: Boolean(data.auto_remind_hackathons_and_meetups),
         remindedEventIds: Array.isArray(data.reminded_event_ids)
@@ -888,7 +1003,7 @@ app.put('/api/db/reminders', async (req, res) => {
 
   const supabase = getSupabaseServerClient();
   if (!supabase) {
-    res.status(503).json({ error: 'Database not configured.' });
+    res.json({ ok: false, configured: false, schemaReady: false });
     return;
   }
 
@@ -919,12 +1034,16 @@ app.put('/api/db/reminders', async (req, res) => {
     );
 
     if (error) {
+      if (isMissingTableError(error)) {
+        res.json({ ok: false, configured: true, schemaReady: false });
+        return;
+      }
       console.error('Supabase reminders write failed:', error.message);
       res.status(500).json({ error: 'Unable to update reminder preferences.' });
       return;
     }
 
-    res.json({ ok: true });
+    res.json({ ok: true, configured: true, schemaReady: true });
   } catch (err) {
     console.error('Unexpected reminders write error:', err);
     res.status(500).json({ error: 'Unable to update reminder preferences.' });
@@ -940,7 +1059,7 @@ app.post('/api/db/sheet-logs', async (req, res) => {
 
   const supabase = getSupabaseServerClient();
   if (!supabase) {
-    res.status(503).json({ error: 'Database not configured.' });
+    res.json({ ok: false, configured: false, schemaReady: false });
     return;
   }
 
@@ -975,15 +1094,339 @@ app.post('/api/db/sheet-logs', async (req, res) => {
     });
 
     if (error) {
+      if (isMissingTableError(error)) {
+        res.json({ ok: false, configured: true, schemaReady: false });
+        return;
+      }
       console.error('Supabase sheet_sync_logs insert failed:', error.message);
       res.status(500).json({ error: 'Unable to record sheet sync log.' });
       return;
     }
 
-    res.json({ ok: true });
+    res.json({ ok: true, configured: true, schemaReady: true });
   } catch (err) {
     console.error('Unexpected sheet_sync_logs error:', err);
     res.status(500).json({ error: 'Unable to record sheet sync log.' });
+  }
+});
+
+app.get('/api/db/applied-hackathons', async (req, res) => {
+  const authUser = await verifyFirebaseBearerToken(req.headers.authorization);
+  if (!authUser) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const supabase = getSupabaseServerClient();
+  if (!supabase) {
+    res.json({ configured: false, schemaReady: false, items: [] });
+    return;
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('applied_hackathons')
+      .select('*')
+      .eq('user_uid', authUser.uid)
+      .order('updated_at', { ascending: false });
+
+    if (error) {
+      if (isMissingTableError(error)) {
+        res.json({ configured: true, schemaReady: false, items: [] });
+        return;
+      }
+      console.error('Supabase applied_hackathons read failed:', error.message);
+      res.status(500).json({ error: 'Unable to load applied hackathons.' });
+      return;
+    }
+
+    const items = (data ?? []).map((row) => ({
+      id: String(row.id),
+      linkedEventId: row.linked_event_id ? String(row.linked_event_id) : null,
+      title: String(row.title),
+      organizer: String(row.organizer ?? ''),
+      platformOrSource: String(row.platform_or_source ?? ''),
+      registrationUrl: String(row.registration_url ?? ''),
+      dateTimeDisplay: String(row.date_time_display ?? ''),
+      location: String(row.location ?? ''),
+      mode:
+        row.mode === 'Offline' || row.mode === 'Hybrid' || row.mode === 'Online'
+          ? row.mode
+          : 'Online',
+      prizePoolDisplay: String(row.prize_pool_display ?? 'Not specified'),
+      status:
+        row.status === 'Applied' ||
+        row.status === 'Shortlisted' ||
+        row.status === 'Submitted' ||
+        row.status === 'Finalist' ||
+        row.status === 'Withdrawn'
+          ? row.status
+          : 'Applied',
+      teamName: String(row.team_name ?? ''),
+      projectIdea: String(row.project_idea ?? ''),
+      notes: String(row.notes ?? ''),
+      appliedAtIst: String(row.applied_at_ist ?? ''),
+      updatedAtIso: row.updated_at ? String(row.updated_at) : new Date().toISOString(),
+    }));
+
+    res.json({ configured: true, schemaReady: true, items });
+  } catch (err) {
+    console.error('Unexpected applied_hackathons read error:', err);
+    res.status(500).json({ error: 'Unable to load applied hackathons.' });
+  }
+});
+
+app.put('/api/db/applied-hackathons', async (req, res) => {
+  const authUser = await verifyFirebaseBearerToken(req.headers.authorization);
+  if (!authUser) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const supabase = getSupabaseServerClient();
+  if (!supabase) {
+    res.json({ ok: false, configured: false, schemaReady: false });
+    return;
+  }
+
+  const body = req.body as { items?: unknown };
+  if (!Array.isArray(body.items)) {
+    res.status(400).json({ error: 'Expected an items array.' });
+    return;
+  }
+
+  const allowedModes = new Set(['Offline', 'Online', 'Hybrid']);
+  const allowedStatuses = new Set(['Applied', 'Shortlisted', 'Submitted', 'Finalist', 'Withdrawn']);
+
+  const sanitizedRows = body.items
+    .slice(0, 100)
+    .filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof (item as Record<string, unknown>).id === 'string' &&
+        typeof (item as Record<string, unknown>).title === 'string' &&
+        String((item as Record<string, unknown>).title).trim().length > 0
+    )
+    .map((item) => {
+      const regUrl =
+        typeof item.registrationUrl === 'string' && isSafePublicHttpUrl(item.registrationUrl)
+          ? item.registrationUrl.slice(0, 500)
+          : '';
+      return {
+        user_uid: authUser.uid,
+        id: String(item.id).slice(0, 120),
+        linked_event_id:
+          typeof item.linkedEventId === 'string' && item.linkedEventId
+            ? item.linkedEventId.slice(0, 120)
+            : null,
+        title: String(item.title).trim().slice(0, 220),
+        organizer: typeof item.organizer === 'string' ? item.organizer.slice(0, 180) : '',
+        platform_or_source:
+          typeof item.platformOrSource === 'string' ? item.platformOrSource.slice(0, 120) : '',
+        registration_url: regUrl,
+        date_time_display:
+          typeof item.dateTimeDisplay === 'string' ? item.dateTimeDisplay.slice(0, 160) : '',
+        location: typeof item.location === 'string' ? item.location.slice(0, 200) : '',
+        mode:
+          typeof item.mode === 'string' && allowedModes.has(item.mode) ? item.mode : 'Online',
+        prize_pool_display:
+          typeof item.prizePoolDisplay === 'string'
+            ? item.prizePoolDisplay.slice(0, 140)
+            : 'Not specified',
+        status:
+          typeof item.status === 'string' && allowedStatuses.has(item.status)
+            ? item.status
+            : 'Applied',
+        team_name: typeof item.teamName === 'string' ? item.teamName.slice(0, 140) : '',
+        project_idea: typeof item.projectIdea === 'string' ? item.projectIdea.slice(0, 240) : '',
+        notes: typeof item.notes === 'string' ? item.notes.slice(0, 1000) : '',
+        applied_at_ist:
+          typeof item.appliedAtIst === 'string'
+            ? item.appliedAtIst.slice(0, 120)
+            : formatIstTimestamp(new Date()),
+        updated_at: new Date().toISOString(),
+      };
+    });
+
+  try {
+    const { error: deleteErr } = await supabase
+      .from('applied_hackathons')
+      .delete()
+      .eq('user_uid', authUser.uid);
+
+    if (deleteErr) {
+      if (isMissingTableError(deleteErr)) {
+        res.json({ ok: false, configured: true, schemaReady: false });
+        return;
+      }
+      console.error('Supabase applied_hackathons delete failed:', deleteErr.message);
+      res.status(500).json({ error: 'Unable to sync applied hackathons.' });
+      return;
+    }
+
+    if (sanitizedRows.length > 0) {
+      const { error: insertErr } = await supabase
+        .from('applied_hackathons')
+        .insert(sanitizedRows);
+
+      if (insertErr) {
+        if (isMissingTableError(insertErr)) {
+          res.json({ ok: false, configured: true, schemaReady: false });
+          return;
+        }
+        console.error('Supabase applied_hackathons insert failed:', insertErr.message);
+        res.status(500).json({ error: 'Unable to sync applied hackathons.' });
+        return;
+      }
+    }
+
+    res.json({ ok: true, configured: true, schemaReady: true, count: sanitizedRows.length });
+  } catch (err) {
+    console.error('Unexpected applied_hackathons write error:', err);
+    res.status(500).json({ error: 'Unable to sync applied hackathons.' });
+  }
+});
+
+function extractPublicClientIp(req: express.Request): string | null {
+  const xff = req.headers['x-forwarded-for'];
+  const rawList = Array.isArray(xff) ? xff.join(',') : typeof xff === 'string' ? xff : '';
+  const candidates = rawList
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (req.socket?.remoteAddress) {
+    candidates.push(req.socket.remoteAddress.replace(/^::ffff:/, ''));
+  }
+
+  for (const ip of candidates) {
+    if (!/^[0-9a-fA-F:.]{3,45}$/.test(ip)) continue;
+    if (
+      ip === '127.0.0.1' ||
+      ip === '::1' ||
+      ip.startsWith('10.') ||
+      ip.startsWith('192.168.') ||
+      ip.startsWith('169.254.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ||
+      ip.startsWith('fc') ||
+      ip.startsWith('fd')
+    ) {
+      continue;
+    }
+    return ip;
+  }
+  return null;
+}
+
+app.get('/api/location/ip', async (req, res) => {
+  const clientIp = extractPublicClientIp(req);
+  if (!clientIp) {
+    res.json({ detected: false, reason: 'local-or-private-ip' });
+    return;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4500);
+  try {
+    const resp = await fetch(`https://ipwho.is/${encodeURIComponent(clientIp)}`, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!resp.ok) {
+      res.json({ detected: false, reason: 'upstream-error' });
+      return;
+    }
+    const data = (await resp.json()) as {
+      success?: boolean;
+      latitude?: number;
+      longitude?: number;
+      city?: string;
+      region?: string;
+      country?: string;
+    };
+    if (
+      data.success &&
+      typeof data.latitude === 'number' &&
+      typeof data.longitude === 'number'
+    ) {
+      const parts = [data.city, data.region || data.country].filter(Boolean);
+      res.json({
+        detected: true,
+        latitude: data.latitude,
+        longitude: data.longitude,
+        label: parts.join(', ') || 'Detected Area',
+      });
+      return;
+    }
+    res.json({ detected: false, reason: 'lookup-incomplete' });
+  } catch {
+    res.json({ detected: false, reason: 'timeout-or-network' });
+  } finally {
+    clearTimeout(timeout);
+  }
+});
+
+app.get('/api/location/geocode', async (req, res) => {
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  if (q.length < 2 || q.length > 100) {
+    res.status(400).json({ error: 'Enter at least 2 characters to search a city or area.' });
+    return;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const runSearch = async (countryFilter: boolean) => {
+      const url = new URL('https://nominatim.openstreetmap.org/search');
+      url.searchParams.set('format', 'jsonv2');
+      url.searchParams.set('limit', '5');
+      url.searchParams.set('q', q);
+      if (countryFilter) {
+        url.searchParams.set('countrycodes', 'in');
+      }
+      const resp = await fetch(url.toString(), {
+        signal: controller.signal,
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'CampusConnect/1.0 (campus-opportunities-app)',
+        },
+      });
+      if (!resp.ok) return [];
+      const rows = (await resp.json()) as Array<{
+        lat?: string;
+        lon?: string;
+        display_name?: string;
+      }>;
+      return rows
+        .map((r) => {
+          const latitude = Number(r.lat);
+          const longitude = Number(r.lon);
+          if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
+          const shortParts = (r.display_name || q)
+            .split(',')
+            .map((p) => p.trim())
+            .filter(Boolean)
+            .slice(0, 2);
+          return {
+            latitude,
+            longitude,
+            label: shortParts.join(', ') || q,
+          };
+        })
+        .filter((item): item is { latitude: number; longitude: number; label: string } =>
+          Boolean(item)
+        );
+    };
+
+    let results = await runSearch(true);
+    if (results.length === 0) {
+      results = await runSearch(false);
+    }
+    res.json({ results });
+  } catch {
+    res.status(502).json({ error: 'Unable to look up that location right now.' });
+  } finally {
+    clearTimeout(timeout);
   }
 });
 

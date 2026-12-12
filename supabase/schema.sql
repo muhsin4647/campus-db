@@ -59,11 +59,33 @@ CREATE TABLE IF NOT EXISTS public.sheet_sync_logs (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS public.applied_hackathons (
+  user_uid TEXT NOT NULL,
+  id TEXT NOT NULL,
+  linked_event_id TEXT,
+  title TEXT NOT NULL,
+  organizer TEXT NOT NULL DEFAULT '',
+  platform_or_source TEXT NOT NULL DEFAULT '',
+  registration_url TEXT NOT NULL DEFAULT '',
+  date_time_display TEXT NOT NULL DEFAULT '',
+  location TEXT NOT NULL DEFAULT '',
+  mode TEXT NOT NULL DEFAULT 'Online' CHECK (mode IN ('Offline', 'Online', 'Hybrid')),
+  prize_pool_display TEXT NOT NULL DEFAULT 'Not specified',
+  status TEXT NOT NULL DEFAULT 'Applied',
+  team_name TEXT NOT NULL DEFAULT '',
+  project_idea TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  applied_at_ist TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_uid, id)
+);
+
 -- Enable Row Level Security (RLS) across all tables
 ALTER TABLE public.campus_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.excluded_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.reminder_preferences ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sheet_sync_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.applied_hackathons ENABLE ROW LEVEL SECURITY;
 
 -- Public read-only access for verified/excluded campus opportunities
 DROP POLICY IF EXISTS "Public read campus_events" ON public.campus_events;
