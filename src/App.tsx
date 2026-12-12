@@ -10,7 +10,27 @@ import {
   ShieldCheck,
   AlertTriangle,
   LogOut,
+  Bell,
+  BellOff,
+  X,
+  LayoutDashboard,
+  CalendarDays,
+  FileSearch,
+  Sun,
+  Moon,
+  Plus,
+  ChevronRight,
 } from 'lucide-react';
+import {
+  getBrowserNotificationPermission,
+  getEventTimingStatus,
+  isHackathonOrMeetup,
+  loadReminderPreferences,
+  requestBrowserNotificationPermission,
+  saveReminderPreferences,
+  sendBrowserNotification,
+} from './lib/reminders.ts';
+import type { BrowserPermissionState, ReminderPreferences } from './lib/reminders.ts';
 import {
   getAccessToken,
   googleSignIn,
@@ -25,6 +45,13 @@ import {
   WORKSHEET_TITLE,
 } from './lib/googleSheets.ts';
 import type { ExistingSpreadsheetInfo } from './lib/googleSheets.ts';
+import {
+  fetchRemindersFromDb,
+  fetchStoredEventsFromDb,
+  logSheetSyncToDb,
+  saveRemindersToDb,
+  syncEventsToDb,
+} from './lib/supabaseApi.ts';
 import type {
   AttendanceMode,
   CampusEvent,
@@ -35,9 +62,12 @@ import type {
 import { GoogleSignInButton } from './components/GoogleSignInButton.tsx';
 import { SheetConfirmModal } from './components/SheetConfirmModal.tsx';
 import { EventDetailDrawer } from './components/EventDetailDrawer.tsx';
+import { DashboardBento } from './components/DashboardBento.tsx';
+import type { WorkspaceTab } from './components/DashboardBento.tsx';
 
-type ActiveTab = 'database' | 'audit' | 'quality' | 'sheets';
 type PresetMode = 'kochi-prioritized' | 'chronological';
+
+const THEME_STORAGE_KEY = 'campusconnect_theme_v1';
 
 function selectPresetIds(events: CampusEvent[], preset: PresetMode): string[] {
   const sorted = [...events].sort(
@@ -46,7 +76,6 @@ function selectPresetIds(events: CampusEvent[], preset: PresetMode): string[] {
   if (preset === 'chronological') {
     return sorted.slice(0, 5).map((e) => e.id);
   }
-  // Prioritize Kochi / Kerala single-event sessions first, then fill with nearest India-accessible online AI/tech events
   const localStrict = sorted.filter((e) => e.isLocalKochiKerala && e.priorityRank === 1);
   const onlineOrSeries = sorted.filter((e) => !localStrict.some((l) => l.id === e.id));
   const combined = [...localStrict, ...onlineOrSeries].slice(0, 5);
@@ -55,8 +84,40 @@ function selectPresetIds(events: CampusEvent[], preset: PresetMode): string[] {
     .map((e) => e.id);
 }
 
+const TAB_TITLES: Record<WorkspaceTab, { title: string; subtitle: string }> = {
+  dashboard: {
+    title: 'Dashboard',
+    subtitle: 'Kochi & Kerala Campus Opportunities · Live Techsnap & Organizer Calendar',
+  },
+  database: {
+    title: 'Event Database',
+    subtitle: 'Verified upcoming tech events sorted ascending for Campus Opportunities',
+  },
+  audit: {
+    title: 'Source Audit',
+    subtitle: 'Public calendar discovery sources and excluded closed/past listings',
+  },
+  quality: {
+    title: 'Quality Control',
+    subtitle: 'Live HTTP and HTML verification against original registration pages',
+  },
+  sheets: {
+    title: 'Google Sheets',
+    subtitle: 'Private Google Sheets database sync and read-back verification',
+  },
+};
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('database');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('dashboard');
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+      return saved === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+
   const [report, setReport] = useState<DiscoveryReport | null>(null);
   const [isLoadingEvents, setIsLoadingEvents] = useState(true);
   const [discoverError, setDiscoverError] = useState<string | null>(null);
@@ -84,6 +145,30 @@ export default function App() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncResult, setSyncResult] = useState<SheetSyncResult | null>(null);
 
+  // Local 24-hour notification reminder state
+  const [reminderPrefs, setReminderPrefs] = useState<ReminderPreferences>(() =>
+    loadReminderPreferences()
+  );
+  const [notifPermission, setNotifPermission] = useState<BrowserPermissionState>(() =>
+    getBrowserNotificationPermission()
+  );
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [showAlertsPanel, setShowAlertsPanel] = useState(false);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
   const loadLiveEvents = async () => {
     setIsLoadingEvents(true);
     setDiscoverError(null);
@@ -95,6 +180,11 @@ export default function App() {
       const data = (await res.json()) as DiscoveryReport;
       setReport(data);
       setSelectedIds(selectPresetIds(data.verifiedEvents, presetMode));
+      if (user) {
+        void syncEventsToDb(data.verifiedEvents, data.excludedEvents).catch(() => {
+          // Non-blocking sync when database env vars or schema are pending
+        });
+      }
     } catch (err: unknown) {
       setDiscoverError(err instanceof Error ? err.message : 'Unable to fetch live events.');
     } finally {
@@ -103,16 +193,65 @@ export default function App() {
   };
 
   useEffect(() => {
-    loadLiveEvents();
+    let cancelled = false;
+    const bootstrapEvents = async () => {
+      try {
+        const stored = await fetchStoredEventsFromDb();
+        if (!cancelled && stored.configured && stored.schemaReady && stored.verifiedEvents.length > 0) {
+          setReport({
+            checkedAtIst: stored.verifiedEvents[0].checkedAt,
+            sourcePagesChecked: [
+              'https://techsnap.in/events/city/kochi',
+              'https://techsnap.in/hackathons/city/kochi',
+              'https://globalai.community/e/r2l6mh6q',
+            ],
+            verifiedEvents: stored.verifiedEvents,
+            excludedEvents: stored.excludedEvents,
+          });
+          setSelectedIds(selectPresetIds(stored.verifiedEvents, presetMode));
+          setIsLoadingEvents(false);
+          return;
+        }
+      } catch {
+        // Fallback to live discovery below
+      }
+      if (!cancelled) {
+        await loadLiveEvents();
+      }
+    };
+    void bootstrapEvents();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    saveReminderPreferences(reminderPrefs);
+    if (user) {
+      void saveRemindersToDb(reminderPrefs);
+    }
+  }, [reminderPrefs, user]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 30000);
+    return () => window.clearInterval(timer);
   }, []);
 
   useEffect(() => {
     const unsubscribe = initAuth(
       async (signedInUser, token) => {
         setUser(signedInUser);
-        setNeedsAuth(false);
-        const found = await findExistingCampusSheet(token);
-        setExistingSheet(found);
+        if (token) {
+          setNeedsAuth(false);
+          const found = await findExistingCampusSheet(token);
+          setExistingSheet(found);
+        }
+        const remoteReminders = await fetchRemindersFromDb();
+        if (remoteReminders) {
+          setReminderPrefs(remoteReminders);
+        }
       },
       () => {
         setUser(null);
@@ -133,6 +272,11 @@ export default function App() {
         setNeedsAuth(false);
         const found = await findExistingCampusSheet(result.accessToken);
         setExistingSheet(found);
+        if (report?.verifiedEvents.length) {
+          void syncEventsToDb(report.verifiedEvents, report.excludedEvents).catch(() => {
+            // Non-blocking sync when database env vars or schema are pending
+          });
+        }
       }
     } catch (err: unknown) {
       setAuthError(err instanceof Error ? err.message : 'Google Sign-In failed.');
@@ -256,6 +400,12 @@ export default function App() {
         name: result.spreadsheetTitle,
         webViewLink: result.spreadsheetUrl,
       });
+      void logSheetSyncToDb({
+        spreadsheetId: result.spreadsheetId,
+        spreadsheetUrl: result.spreadsheetUrl,
+        rowCount: result.writtenRows.length,
+        syncedAtIst: result.syncedAtIst,
+      });
       setIsConfirmModalOpen(false);
       setActiveTab('sheets');
     } catch (err: unknown) {
@@ -265,7 +415,117 @@ export default function App() {
     }
   };
 
-  const localKochiCount = allVerifiedEvents.filter((e) => e.isLocalKochiKerala).length;
+  const isEventReminded = (ev: CampusEvent): boolean => {
+    if (reminderPrefs.remindedEventIds.includes(ev.id)) return true;
+    return reminderPrefs.autoRemindHackathonsAndMeetups && isHackathonOrMeetup(ev);
+  };
+
+  const active24hAlerts = useMemo(() => {
+    return allVerifiedEvents
+      .filter((ev) => {
+        if (!isEventReminded(ev)) return false;
+        if (reminderPrefs.dismissedAlertIds.includes(ev.id)) return false;
+        const timing = getEventTimingStatus(ev, nowMs);
+        return timing.isUpcoming && timing.isWithin24Hours;
+      })
+      .map((ev) => ({
+        event: ev,
+        timing: getEventTimingStatus(ev, nowMs),
+      }));
+  }, [allVerifiedEvents, reminderPrefs, nowMs]);
+
+  const remindedUpcomingCount = useMemo(() => {
+    return allVerifiedEvents.filter(
+      (ev) => isEventReminded(ev) && getEventTimingStatus(ev, nowMs).isUpcoming
+    ).length;
+  }, [allVerifiedEvents, reminderPrefs, nowMs]);
+
+  useEffect(() => {
+    if (notifPermission !== 'granted' || active24hAlerts.length === 0) return;
+    const newlyFired: string[] = [];
+    for (const item of active24hAlerts) {
+      if (!reminderPrefs.firedBrowserAlertIds.includes(item.event.id)) {
+        const sent = sendBrowserNotification(item.event, item.timing.countdownLabel);
+        if (sent) newlyFired.push(item.event.id);
+      }
+    }
+    if (newlyFired.length > 0) {
+      setReminderPrefs((prev) => ({
+        ...prev,
+        firedBrowserAlertIds: [...new Set([...prev.firedBrowserAlertIds, ...newlyFired])],
+      }));
+    }
+  }, [active24hAlerts, notifPermission, reminderPrefs.firedBrowserAlertIds]);
+
+  const handleToggleMasterReminders = async () => {
+    const turningOn = !reminderPrefs.autoRemindHackathonsAndMeetups;
+    if (turningOn && notifPermission === 'default') {
+      const nextPerm = await requestBrowserNotificationPermission();
+      setNotifPermission(nextPerm);
+    }
+
+    setReminderPrefs((prev) => {
+      if (turningOn) {
+        const autoIds = allVerifiedEvents
+          .filter((ev) => isHackathonOrMeetup(ev) && getEventTimingStatus(ev).isUpcoming)
+          .map((ev) => ev.id);
+        return {
+          ...prev,
+          autoRemindHackathonsAndMeetups: true,
+          remindedEventIds: [...new Set([...prev.remindedEventIds, ...autoIds])],
+          dismissedAlertIds: [],
+        };
+      }
+      return {
+        ...prev,
+        autoRemindHackathonsAndMeetups: false,
+        remindedEventIds: [],
+      };
+    });
+  };
+
+  const handleToggleSingleReminder = async (ev: CampusEvent) => {
+    const currentlyReminded = isEventReminded(ev);
+    if (!currentlyReminded && notifPermission === 'default') {
+      const nextPerm = await requestBrowserNotificationPermission();
+      setNotifPermission(nextPerm);
+    }
+
+    setReminderPrefs((prev) => {
+      const baseIds = prev.autoRemindHackathonsAndMeetups
+        ? allVerifiedEvents
+            .filter((item) => isHackathonOrMeetup(item) || prev.remindedEventIds.includes(item.id))
+            .map((item) => item.id)
+        : prev.remindedEventIds;
+
+      const nextIds = currentlyReminded
+        ? baseIds.filter((id) => id !== ev.id)
+        : [...new Set([...baseIds, ev.id])];
+
+      return {
+        ...prev,
+        autoRemindHackathonsAndMeetups: currentlyReminded
+          ? false
+          : prev.autoRemindHackathonsAndMeetups,
+        remindedEventIds: nextIds,
+        dismissedAlertIds: currentlyReminded
+          ? prev.dismissedAlertIds
+          : prev.dismissedAlertIds.filter((id) => id !== ev.id),
+      };
+    });
+  };
+
+  const handleDismissAlert = (eventId: string) => {
+    setReminderPrefs((prev) => ({
+      ...prev,
+      dismissedAlertIds: [...new Set([...prev.dismissedAlertIds, eventId])],
+    }));
+  };
+
+  const handleEnableBrowserAlerts = async () => {
+    const nextPerm = await requestBrowserNotificationPermission();
+    setNotifPermission(nextPerm);
+  };
 
   const qualityAudit = useMemo(() => {
     const names = selectedEventsSorted.map((e) => e.event.trim().toLowerCase());
@@ -298,774 +558,1103 @@ export default function App() {
     };
   }, [selectedEventsSorted, verifications]);
 
-  return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
-      {/* Three-Zone Top Bar Contract */}
-      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-[1380px] items-center justify-between gap-8 px-6 py-3.5">
-          <a
-            href="#top"
-            onClick={(e) => {
-              e.preventDefault();
-              setActiveTab('database');
-            }}
-            className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
-          >
-            CampusConnect
-          </a>
+  const navItems: Array<{ id: WorkspaceTab; label: string; icon: React.ReactNode }> = [
+    {
+      id: 'dashboard',
+      label: 'Dashboard',
+      icon: <LayoutDashboard className="h-4 w-4" aria-hidden="true" />,
+    },
+    {
+      id: 'database',
+      label: 'Event Database',
+      icon: <CalendarDays className="h-4 w-4" aria-hidden="true" />,
+    },
+    {
+      id: 'audit',
+      label: 'Source Audit',
+      icon: <FileSearch className="h-4 w-4" aria-hidden="true" />,
+    },
+    {
+      id: 'quality',
+      label: 'Quality Control',
+      icon: <ShieldCheck className="h-4 w-4" aria-hidden="true" />,
+    },
+    {
+      id: 'sheets',
+      label: 'Google Sheets',
+      icon: <FileSpreadsheet className="h-4 w-4" aria-hidden="true" />,
+    },
+  ];
 
-          <nav className="hidden md:flex items-center gap-7 text-sm font-medium">
-            {(
-              [
-                ['database', 'Event Database'],
-                ['audit', 'Source Audit'],
-                ['quality', 'Quality Control'],
-                ['sheets', 'Google Sheets'],
-              ] as Array<[ActiveTab, string]>
-            ).map(([tabId, label]) => {
-              const active = activeTab === tabId;
-              return (
+  const activeMeta = TAB_TITLES[activeTab];
+  const userInitials = user?.displayName
+    ? user.displayName
+        .split(' ')
+        .map((n) => n[0])
+        .join('')
+        .slice(0, 2)
+        .toUpperCase()
+    : user?.email
+      ? user.email[0].toUpperCase()
+      : 'CC';
+
+  return (
+    <div className="min-h-screen bg-[#F4F5FA] dark:bg-[#0B1120] text-slate-900 dark:text-slate-100">
+      <div className="mx-auto flex max-w-[1440px] min-h-screen gap-6 px-4 py-5 sm:px-6">
+        {/* LEFT SIDEBAR (Desktop) */}
+        <aside className="hidden lg:flex w-[228px] shrink-0 flex-col justify-between py-1">
+          <div className="space-y-8">
+            {/* Brand Wordmark */}
+            <a
+              href="#dashboard"
+              onClick={(e) => {
+                e.preventDefault();
+                setActiveTab('dashboard');
+              }}
+              className="flex items-center gap-2.5 px-2 text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap"
+            >
+              <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#6561F5] text-white shadow-[0_6px_16px_rgba(101,97,245,0.3)]">
+                <ChevronRight className="h-5 w-5 stroke-[2.75]" aria-hidden="true" />
+              </span>
+              <span>CampusConnect.</span>
+            </a>
+
+            {/* Vertical Pill Navigation */}
+            <nav aria-label="Primary navigation" className="space-y-2.5">
+              {navItems.map((item) => {
+                const isActive = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActiveTab(item.id)}
+                    className={`flex w-full items-center gap-3 rounded-full px-4 py-3 text-xs font-semibold transition-all whitespace-nowrap ${
+                      isActive
+                        ? 'bg-[#6561F5] text-white shadow-[0_8px_20px_rgba(101,97,245,0.28)]'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200/70 dark:border-slate-800 hover:border-[#6561F5]/40 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    <span className={isActive ? 'text-white' : 'text-slate-500 dark:text-slate-400'}>
+                      {item.icon}
+                    </span>
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+
+            {/* Quick Refresh Plus Button */}
+            <div className="flex justify-center pt-1">
+              <button
+                type="button"
+                onClick={loadLiveEvents}
+                disabled={isLoadingEvents}
+                title="Refresh live event sources"
+                aria-label="Refresh live event sources"
+                className="flex h-10 w-10 items-center justify-center rounded-full border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 shadow-sm hover:border-[#6561F5]/50 hover:text-[#6561F5] disabled:opacity-50 transition-colors"
+              >
+                <Plus
+                  className={`h-4 w-4 ${isLoadingEvents ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+              </button>
+            </div>
+          </div>
+
+          {/* Bottom Account Action */}
+          <div className="pt-6">
+            {!needsAuth && user ? (
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="flex w-full items-center gap-3 rounded-full border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+              >
+                <LogOut className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                <span>Log Out</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleLogin}
+                disabled={isLoggingIn}
+                className="flex w-full items-center justify-center gap-2 rounded-full border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-[#6561F5]/40 transition-colors"
+              >
+                <span>{isLoggingIn ? 'Signing in...' : 'Connect Google'}</span>
+              </button>
+            )}
+          </div>
+        </aside>
+
+        {/* MAIN WORKSPACE CANVAS */}
+        <div className="flex-1 min-w-0 space-y-5">
+          {/* TOP BAR */}
+          <header className="flex flex-wrap items-center justify-between gap-4">
+            {/* Search Pill */}
+            <div className="flex flex-1 items-center gap-2.5 min-w-[240px] max-w-md">
+              <div className="relative flex-1">
+                <Search
+                  className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    if (activeTab === 'dashboard' && e.target.value.trim().length > 0) {
+                      setActiveTab('database');
+                    }
+                  }}
+                  placeholder="Search events, Kochi venues, AI workshops..."
+                  className="w-full rounded-full border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 py-2.5 pl-10 pr-4 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 shadow-[0_2px_8px_rgba(15,23,42,0.02)] focus:border-[#6561F5] focus:outline-none"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={loadLiveEvents}
+                disabled={isLoadingEvents}
+                title="Refresh live sources"
+                aria-label="Refresh live sources"
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-[#6561F5]/50 hover:text-[#6561F5] disabled:opacity-60 transition-colors"
+              >
+                <RefreshCw
+                  className={`h-4 w-4 ${isLoadingEvents ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+              </button>
+            </div>
+
+            {/* Right Controls: Theme Toggle, 24h Alert Bell, User Account */}
+            <div className="flex items-center gap-2.5">
+              {/* Light / Dark Mode Switch */}
+              <div
+                className="flex items-center gap-1 rounded-full border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-1 shadow-[0_2px_8px_rgba(15,23,42,0.02)]"
+                role="group"
+                aria-label="Color theme"
+              >
                 <button
-                  key={tabId}
                   type="button"
-                  onClick={() => setActiveTab(tabId)}
-                  className={`border-b-2 py-1 transition-colors whitespace-nowrap shrink-0 ${
-                    active
-                      ? 'border-blue-600 text-slate-900'
-                      : 'border-transparent text-slate-500 hover:text-slate-900'
+                  onClick={() => setTheme('light')}
+                  aria-label="Light mode"
+                  className={`flex h-7 w-7 items-center justify-center rounded-full transition-colors ${
+                    theme === 'light'
+                      ? 'bg-[#6561F5] text-white'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
-                  {label}
+                  <Sun className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTheme('dark')}
+                  aria-label="Dark mode"
+                  className={`flex h-7 w-7 items-center justify-center rounded-full transition-colors ${
+                    theme === 'dark'
+                      ? 'bg-[#6561F5] text-white'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Moon className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+
+              {/* 24h Notification Bell Button */}
+              <button
+                type="button"
+                onClick={() => setShowAlertsPanel((prev) => !prev)}
+                aria-label="Toggle 24-hour event alerts"
+                className="relative flex h-9 w-9 items-center justify-center rounded-full border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-[#6561F5]/50 hover:text-[#6561F5] transition-colors"
+              >
+                <Bell className="h-4 w-4" aria-hidden="true" />
+                {active24hAlerts.length > 0 && (
+                  <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#6561F5] px-1 font-mono text-[10px] font-semibold text-white">
+                    {active24hAlerts.length}
+                  </span>
+                )}
+              </button>
+
+              {/* Google Account Chip / Sign In */}
+              {needsAuth ? (
+                <GoogleSignInButton
+                  onClick={handleLogin}
+                  disabled={isLoggingIn}
+                  label={isLoggingIn ? 'Signing in...' : 'Sign in with Google'}
+                />
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('sheets')}
+                  className="flex items-center gap-2.5 rounded-full border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 py-1 pl-1.5 pr-3.5 text-xs font-medium text-slate-800 dark:text-slate-200 hover:border-[#6561F5]/50 transition-colors"
+                >
+                  <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[#EFEFFE] dark:bg-indigo-950 font-semibold text-[#6561F5] dark:text-indigo-300">
+                    {userInitials}
+                  </span>
+                  <span className="hidden sm:inline max-w-[160px] truncate">
+                    {user?.displayName || user?.email || 'Connected'}
+                  </span>
+                </button>
+              )}
+            </div>
+          </header>
+
+          {/* Mobile Navigation Bar */}
+          <nav
+            aria-label="Mobile navigation"
+            className="flex lg:hidden items-center gap-1.5 overflow-x-auto rounded-full border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-1.5"
+          >
+            {navItems.map((item) => {
+              const isActive = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                    isActive
+                      ? 'bg-[#6561F5] text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {item.label}
                 </button>
               );
             })}
           </nav>
 
-          <div className="flex items-center gap-3 shrink-0">
-            {needsAuth ? (
-              <GoogleSignInButton
-                onClick={handleLogin}
-                disabled={isLoggingIn}
-                label={isLoggingIn ? 'Signing in...' : 'Sign in with Google'}
-              />
-            ) : (
-              <button
-                type="button"
-                onClick={handleOpenSyncModal}
-                disabled={selectedEventsSorted.length === 0}
-                className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0"
-              >
-                <FileSpreadsheet className="h-4 w-4" aria-hidden="true" />
-                <span>
-                  {existingSheet ? 'Update Campus Sheet' : 'Create Campus Sheet'}
-                </span>
-              </button>
-            )}
-          </div>
-        </div>
-      </header>
+          {/* SECTION TITLE + PRIMARY ACTION */}
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white text-balance">
+                {activeMeta.title}
+              </h1>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                {activeMeta.subtitle}
+              </p>
+            </div>
 
-      <main className="mx-auto max-w-[1380px] px-6 py-8 space-y-6">
-        {/* Page Heading + Account Context */}
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-          <div>
-            <p className="text-xs font-medium text-slate-500">
-              Kochi &amp; Kerala Campus Opportunities · Primary Source: techsnap.in/events/city/kochi
-            </p>
-            <h1 className="mt-1.5 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl text-balance">
-              Upcoming Tech Events &amp; Google Sheets Database
-            </h1>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3">
-            {!needsAuth && user && (
-              <div className="flex items-center gap-3 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs text-slate-700">
-                <span className="truncate max-w-[200px] font-medium">
-                  {user.email || user.displayName}
-                </span>
+            <div className="flex items-center gap-2.5 shrink-0">
+              {needsAuth ? (
                 <button
                   type="button"
-                  onClick={handleLogout}
-                  className="inline-flex items-center gap-1 text-slate-500 hover:text-slate-900 whitespace-nowrap shrink-0"
+                  onClick={handleLogin}
+                  disabled={isLoggingIn}
+                  className="inline-flex items-center gap-2 rounded-full border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 shadow-sm hover:border-[#6561F5]/50 transition-colors whitespace-nowrap shrink-0"
                 >
-                  <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Sign out</span>
+                  <Plus className="h-3.5 w-3.5 text-[#6561F5]" aria-hidden="true" />
+                  <span>{isLoggingIn ? 'Connecting...' : 'Create Campus Sheet'}</span>
                 </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleOpenSyncModal}
+                  disabled={selectedEventsSorted.length === 0}
+                  className="inline-flex items-center gap-2 rounded-full border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 shadow-sm hover:border-[#6561F5]/50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Plus className="h-3.5 w-3.5 text-[#6561F5]" aria-hidden="true" />
+                  <span>
+                    {existingSheet ? 'Update Campus Sheet' : 'Create Campus Sheet'}
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Auth, Discovery, or Sync Errors */}
+          {(authError || discoverError || syncError) && (
+            <div className="flex items-start gap-2.5 rounded-2xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-4 py-3 text-xs text-red-800 dark:text-red-200">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400 mt-0.5" aria-hidden="true" />
+              <span>{authError || discoverError || syncError}</span>
+            </div>
+          )}
+
+          {/* 24-Hour Reminder Alerts Panel (auto-shown if <24h alerts exist or toggled by Bell) */}
+          {(active24hAlerts.length > 0 || showAlertsPanel) && (
+            <section
+              aria-label="24-hour event reminders"
+              className="rounded-[24px] border border-amber-200/90 dark:border-amber-900/50 bg-white dark:bg-slate-900 px-5 py-4 space-y-3 shadow-[0_2px_12px_rgba(15,23,42,0.03)]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  <span className="flex h-7 w-7 items-center justify-center rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300">
+                    <Bell className="h-3.5 w-3.5" aria-hidden="true" />
+                  </span>
+                  <span>
+                    {active24hAlerts.length > 0
+                      ? `24-Hour Reminder Alert: ${active24hAlerts.length} upcoming ${
+                          active24hAlerts.length === 1 ? 'event starts' : 'events start'
+                        } within 24 hours`
+                      : '24-Hour Reminder Settings'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {notifPermission === 'default' && (
+                    <button
+                      type="button"
+                      onClick={handleEnableBrowserAlerts}
+                      className="rounded-full border border-slate-200 dark:border-slate-700 bg-[#F4F5FA] dark:bg-slate-800 px-3 py-1 text-[11px] font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-200/70 whitespace-nowrap"
+                    >
+                      Allow Desktop Notifications
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={reminderPrefs.autoRemindHackathonsAndMeetups}
+                    onClick={handleToggleMasterReminders}
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                      reminderPrefs.autoRemindHackathonsAndMeetups
+                        ? 'bg-[#6561F5] text-white'
+                        : 'border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    <span>
+                      Hackathons &amp; Meetups:{' '}
+                      {reminderPrefs.autoRemindHackathonsAndMeetups ? 'On' : 'Off'}
+                    </span>
+                  </button>
+                  {showAlertsPanel && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAlertsPanel(false)}
+                      className="rounded-full p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      aria-label="Close alerts panel"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
-            )}
 
-            <button
-              type="button"
-              onClick={loadLiveEvents}
-              disabled={isLoadingEvents}
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap shrink-0"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${isLoadingEvents ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              <span>{isLoadingEvents ? 'Verifying Live Sources...' : 'Refresh Live Sources'}</span>
-            </button>
-          </div>
-        </div>
+              {active24hAlerts.length > 0 ? (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {active24hAlerts.map(({ event, timing }) => (
+                    <div
+                      key={event.id}
+                      className="flex flex-wrap items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => setInspectedEvent(event)}
+                          className="font-semibold text-slate-900 dark:text-slate-100 hover:text-[#6561F5] hover:underline text-left"
+                        >
+                          {event.event}
+                        </button>
+                        <span className="ml-2 font-mono text-[11px] font-medium text-amber-700 dark:text-amber-300 tabular-nums">
+                          {timing.countdownLabel}
+                        </span>
+                        <span className="ml-2 text-slate-500 dark:text-slate-400">
+                          · {event.location}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <a
+                          href={event.registrationUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-full border border-slate-200 dark:border-slate-700 bg-[#FAFBFD] dark:bg-slate-800 px-3 py-1 text-[11px] font-medium text-slate-800 dark:text-slate-200 hover:border-[#6561F5]/50"
+                        >
+                          <span>Open Registration</span>
+                          <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => handleDismissAlert(event.id)}
+                          className="rounded-full p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          aria-label={`Dismiss alert for ${event.event}`}
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {remindedUpcomingCount > 0
+                    ? `${remindedUpcomingCount} upcoming hackathon or meetup reminders scheduled. Alerts fire automatically 24 hours before event start.`
+                    : 'Turn on reminders to automatically receive a local alert 24 hours before any upcoming hackathon or meetup starts.'}
+                </p>
+              )}
+            </section>
+          )}
 
-        {/* Auth or Discovery Errors */}
-        {(authError || discoverError || syncError) && (
-          <div className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800">
-            <AlertTriangle className="h-4 w-4 shrink-0 text-red-600 mt-0.5" aria-hidden="true" />
-            <span>{authError || discoverError || syncError}</span>
-          </div>
-        )}
+          {/* TAB 0: DASHBOARD BENTO */}
+          {activeTab === 'dashboard' && (
+            <DashboardBento
+              report={report}
+              isLoading={isLoadingEvents}
+              selectedEvents={selectedEventsSorted}
+              syncResult={syncResult}
+              presetMode={presetMode}
+              autoRemindHackathonsAndMeetups={reminderPrefs.autoRemindHackathonsAndMeetups}
+              remindedUpcomingCount={remindedUpcomingCount}
+              active24hAlerts={active24hAlerts}
+              onToggleMasterReminders={handleToggleMasterReminders}
+              onTogglePreset={() =>
+                handlePresetSwitch(
+                  presetMode === 'kochi-prioritized' ? 'chronological' : 'kochi-prioritized'
+                )
+              }
+              onNavigateTab={setActiveTab}
+              onInspectEvent={setInspectedEvent}
+            />
+          )}
 
-        {/* Mobile Tab Navigation */}
-        <div className="flex md:hidden items-center gap-1 overflow-x-auto rounded-lg border border-slate-200 bg-white p-1">
-          {(
-            [
-              ['database', 'Database'],
-              ['audit', 'Audit'],
-              ['quality', 'Quality'],
-              ['sheets', 'Sheets'],
-            ] as Array<[ActiveTab, string]>
-          ).map(([tabId, label]) => (
-            <button
-              key={tabId}
-              type="button"
-              onClick={() => setActiveTab(tabId)}
-              className={`flex-1 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
-                activeTab === tabId
-                  ? 'bg-slate-900 text-white'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+          {/* TAB 1: EVENT DATABASE */}
+          {activeTab === 'database' && (
+            <section className="space-y-4">
+              {/* Filter & Reminder Toolbar */}
+              <div className="flex flex-col gap-3 rounded-[24px] border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-[0_2px_12px_rgba(15,23,42,0.03)] lg:flex-row lg:items-center lg:justify-between">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-1 rounded-full bg-[#F4F5FA] dark:bg-slate-800 p-1">
+                    {(['All', 'Offline', 'Online', 'Hybrid'] as const).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => setModeFilter(mode)}
+                        className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                          modeFilter === mode
+                            ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-sm'
+                            : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        {mode}
+                      </button>
+                    ))}
+                  </div>
 
-        {/* Four-Metric Summary Strip */}
-        <section
-          aria-label="Database summary"
-          className="grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-slate-200 bg-slate-200 sm:grid-cols-2 lg:grid-cols-4"
-        >
-          <div className="bg-white px-5 py-4">
-            <div className="text-xs text-slate-500">Verified Upcoming Events</div>
-            <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-slate-900">
-              {isLoadingEvents ? '—' : allVerifiedEvents.length}
-            </div>
-            <div className="mt-1 text-xs text-slate-500">
-              {report ? `${report.excludedEvents.length} closed or past excluded` : 'Checking calendar'}
-            </div>
-          </div>
-
-          <div className="bg-white px-5 py-4">
-            <div className="text-xs text-slate-500">Kochi In-Person / Hybrid</div>
-            <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-slate-900">
-              {isLoadingEvents ? '—' : localKochiCount}
-            </div>
-            <div className="mt-1 text-xs text-slate-500">
-              Prioritized in Kochi, Kerala
-            </div>
-          </div>
-
-          <div className="bg-white px-5 py-4">
-            <div className="text-xs text-slate-500">Selected for Event Database</div>
-            <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-slate-900">
-              {selectedEventsSorted.length} / 5
-            </div>
-            <div className="mt-1 text-xs text-slate-500">
-              Sorted ascending by event date
-            </div>
-          </div>
-
-          <div className="bg-white px-5 py-4">
-            <div className="text-xs text-slate-500">Checked At (Asia/Kolkata)</div>
-            <div className="mt-1.5 font-mono text-sm font-medium tabular-nums text-slate-900">
-              {report ? report.checkedAtIst.replace(' (Asia/Kolkata)', '') : 'Checking...'}
-            </div>
-            <div className="mt-1 text-xs text-slate-500">
-              Live HTTP &amp; registration check
-            </div>
-          </div>
-        </section>
-
-        {/* TAB 1: EVENT DATABASE */}
-        {activeTab === 'database' && (
-          <section className="space-y-4">
-            {/* Toolbar: Search, Mode Filters, Selection Presets */}
-            <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 lg:flex-row lg:items-center lg:justify-between">
-              <div className="flex flex-1 flex-col gap-3 sm:flex-row sm:items-center">
-                <div className="relative flex-1 max-w-md">
-                  <Search
-                    className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
-                    aria-hidden="true"
-                  />
-                  <input
-                    type="search"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Filter by event, venue, organizer, or audience..."
-                    className="w-full rounded-lg border border-slate-200 bg-slate-50 py-2 pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
-                  />
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={reminderPrefs.autoRemindHackathonsAndMeetups}
+                    onClick={handleToggleMasterReminders}
+                    className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      reminderPrefs.autoRemindHackathonsAndMeetups
+                        ? 'border-[#6561F5] bg-[#6561F5] text-white hover:bg-[#5550E6]'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-[#6561F5]/40'
+                    }`}
+                  >
+                    {reminderPrefs.autoRemindHackathonsAndMeetups ? (
+                      <Bell className="h-3.5 w-3.5" aria-hidden="true" />
+                    ) : (
+                      <BellOff className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>
+                      24h Hackathon &amp; Meetup Alerts:{' '}
+                      {reminderPrefs.autoRemindHackathonsAndMeetups ? 'On' : 'Off'}
+                    </span>
+                    {remindedUpcomingCount > 0 && (
+                      <span className="font-mono text-[11px] tabular-nums opacity-90">
+                        ({remindedUpcomingCount})
+                      </span>
+                    )}
+                  </button>
                 </div>
 
-                <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
-                  {(['All', 'Offline', 'Online', 'Hybrid'] as const).map((mode) => (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400 mr-1">
+                    <Filter className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Top 5 preset:</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handlePresetSwitch('kochi-prioritized')}
+                    className={`rounded-full border px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                      presetMode === 'kochi-prioritized'
+                        ? 'border-[#6561F5] bg-[#EFEFFE] dark:bg-indigo-950/60 text-[#5B55EC] dark:text-indigo-200'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50'
+                    }`}
+                  >
+                    Kochi-Prioritized 5
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handlePresetSwitch('chronological')}
+                    className={`rounded-full border px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                      presetMode === 'chronological'
+                        ? 'border-[#6561F5] bg-[#EFEFFE] dark:bg-indigo-950/60 text-[#5B55EC] dark:text-indigo-200'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50'
+                    }`}
+                  >
+                    Strict Next 5 Dates
+                  </button>
+                </div>
+              </div>
+
+              {/* 7-Column Event Database Table */}
+              <div className="overflow-hidden rounded-[24px] border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-[0_2px_12px_rgba(15,23,42,0.03)]">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-6 py-4">
+                  <div>
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Worksheet Preview: {SPREADSHEET_TITLE} / {WORKSHEET_TITLE}
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Select up to 5 verified events for Google Sheets export. Click any event
+                      title to inspect live source checks.
+                    </p>
+                  </div>
+                  {!needsAuth && (
                     <button
-                      key={mode}
                       type="button"
-                      onClick={() => setModeFilter(mode)}
-                      className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                        modeFilter === mode
-                          ? 'bg-white text-slate-900 shadow-sm'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
+                      onClick={handleOpenSyncModal}
+                      disabled={selectedEventsSorted.length === 0}
+                      className="rounded-full bg-[#6561F5] px-4 py-2 text-xs font-medium text-white hover:bg-[#5550E6] disabled:opacity-50 whitespace-nowrap shrink-0"
                     >
-                      {mode}
+                      Export {selectedEventsSorted.length} Selected Rows
                     </button>
+                  )}
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-800 bg-[#FAFBFD] dark:bg-slate-800/50 text-slate-600 dark:text-slate-400">
+                        <th className="w-12 px-4 py-3 font-medium">Row</th>
+                        <th className="min-w-[220px] px-4 py-3 font-medium">Event</th>
+                        <th className="min-w-[190px] px-4 py-3 font-medium">Date and time</th>
+                        <th className="min-w-[200px] px-4 py-3 font-medium">Location</th>
+                        <th className="min-w-[170px] px-4 py-3 font-medium">Audience</th>
+                        <th className="min-w-[140px] px-4 py-3 font-medium">Registration URL</th>
+                        <th className="min-w-[140px] px-4 py-3 font-medium">Source URL</th>
+                        <th className="min-w-[175px] px-4 py-3 font-medium">Checked at</th>
+                        <th className="min-w-[145px] px-4 py-3 font-medium">24h Reminder</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {isLoadingEvents &&
+                        Array.from({ length: 5 }).map((_, i) => (
+                          <tr key={i} className="animate-pulse">
+                            <td colSpan={9} className="px-4 py-4">
+                              <div className="h-4 w-full rounded bg-slate-100 dark:bg-slate-800" />
+                            </td>
+                          </tr>
+                        ))}
+
+                      {!isLoadingEvents && filteredEvents.length === 0 && (
+                        <tr>
+                          <td
+                            colSpan={9}
+                            className="px-6 py-10 text-center text-slate-500 dark:text-slate-400"
+                          >
+                            No verified upcoming events match your current filter. Clear the search
+                            or refresh live sources.
+                          </td>
+                        </tr>
+                      )}
+
+                      {!isLoadingEvents &&
+                        filteredEvents.map((ev) => {
+                          const isSelected = selectedIds.includes(ev.id);
+                          const exportIndex = selectedEventsSorted.findIndex((s) => s.id === ev.id);
+                          const reminded = isEventReminded(ev);
+                          const timing = getEventTimingStatus(ev, nowMs);
+                          return (
+                            <tr
+                              key={ev.id}
+                              className={`transition-colors hover:bg-slate-50/80 dark:hover:bg-slate-800/40 ${
+                                isSelected ? 'bg-[#EFEFFE]/45 dark:bg-indigo-950/20' : ''
+                              }`}
+                            >
+                              <td className="px-4 py-3.5 align-top">
+                                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={isSelected}
+                                    onChange={() => toggleSelectEvent(ev.id)}
+                                    className="h-4 w-4 rounded border-slate-300 text-[#6561F5] focus:ring-[#6561F5]"
+                                    aria-label={`Include ${ev.event} in Google Sheet`}
+                                  />
+                                  {exportIndex >= 0 && (
+                                    <span className="font-mono text-[11px] tabular-nums text-[#6561F5] dark:text-indigo-300 font-semibold">
+                                      {exportIndex + 1}
+                                    </span>
+                                  )}
+                                </label>
+                              </td>
+
+                              <td className="px-4 py-3.5 align-top">
+                                <button
+                                  type="button"
+                                  onClick={() => setInspectedEvent(ev)}
+                                  className="text-left font-semibold text-slate-900 dark:text-slate-100 hover:text-[#6561F5] hover:underline"
+                                >
+                                  {ev.event}
+                                </button>
+                                <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                                  {ev.category} · {ev.registrationStatus} · {ev.priceDisplay}
+                                </div>
+                              </td>
+
+                              <td className="px-4 py-3.5 align-top font-mono text-[11px] tabular-nums text-slate-800 dark:text-slate-200">
+                                {ev.dateTimeDisplay}
+                              </td>
+
+                              <td className="px-4 py-3.5 align-top text-slate-700 dark:text-slate-300">
+                                {ev.location}
+                              </td>
+
+                              <td className="px-4 py-3.5 align-top text-slate-700 dark:text-slate-300">
+                                {ev.audience}
+                              </td>
+
+                              <td className="px-4 py-3.5 align-top">
+                                <a
+                                  href={ev.registrationUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 font-mono text-[11px] text-[#5B55EC] dark:text-indigo-300 hover:underline"
+                                >
+                                  <span className="max-w-[155px] truncate">
+                                    {ev.registrationUrl.replace(/^https?:\/\//, '')}
+                                  </span>
+                                  <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                </a>
+                              </td>
+
+                              <td className="px-4 py-3.5 align-top">
+                                <a
+                                  href={ev.sourceUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:underline"
+                                >
+                                  <span className="max-w-[155px] truncate">
+                                    {ev.sourceUrl.replace(/^https?:\/\//, '')}
+                                  </span>
+                                  <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                </a>
+                              </td>
+
+                              <td className="px-4 py-3.5 align-top font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-400">
+                                {ev.checkedAt}
+                              </td>
+
+                              <td className="px-4 py-3.5 align-top">
+                                <div className="space-y-1">
+                                  <button
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={reminded}
+                                    onClick={() => handleToggleSingleReminder(ev)}
+                                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                                      reminded
+                                        ? 'border-[#6561F5] bg-[#EFEFFE] dark:bg-indigo-950/70 text-[#5B55EC] dark:text-indigo-200 hover:bg-indigo-100/80'
+                                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:border-[#6561F5]/40'
+                                    }`}
+                                  >
+                                    {reminded ? (
+                                      <Bell className="h-3 w-3" aria-hidden="true" />
+                                    ) : (
+                                      <BellOff className="h-3 w-3" aria-hidden="true" />
+                                    )}
+                                    <span>{reminded ? 'Alert On' : 'Remind 24h'}</span>
+                                  </button>
+                                  {reminded && timing.isUpcoming && (
+                                    <div className="font-mono text-[10px] tabular-nums text-slate-500 dark:text-slate-400">
+                                      {timing.isWithin24Hours
+                                        ? `Alert active · ${timing.countdownLabel}`
+                                        : `24h prior (${timing.countdownLabel})`}
+                                    </div>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* TAB 2: SOURCE AUDIT */}
+          {activeTab === 'audit' && (
+            <section className="space-y-5">
+              <div className="rounded-[24px] border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-[0_2px_12px_rgba(15,23,42,0.03)] space-y-4">
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Crawled Public Event Calendars
+                </h2>
+                <p className="text-xs text-slate-600 dark:text-slate-400">
+                  Every discovery run inspects live JSON-LD event schedules and official organizer
+                  registration pages without submitting forms or personal information.
+                </p>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  {(report?.sourcePagesChecked || [
+                    'https://techsnap.in/events/city/kochi',
+                    'https://techsnap.in/hackathons/city/kochi',
+                    'https://globalai.community/e/r2l6mh6q',
+                  ]).map((srcUrl) => (
+                    <a
+                      key={srcUrl}
+                      href={srcUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center justify-between gap-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-[#FAFBFD] dark:bg-slate-800/50 px-4 py-3 text-xs font-mono text-slate-800 dark:text-slate-200 hover:border-[#6561F5]/40"
+                    >
+                      <span className="truncate">{srcUrl.replace(/^https?:\/\//, '')}</span>
+                      <ExternalLink className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                    </a>
                   ))}
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-1 text-xs text-slate-500 mr-1">
-                  <Filter className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Top 5 preset:</span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => handlePresetSwitch('kochi-prioritized')}
-                  className={`rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
-                    presetMode === 'kochi-prioritized'
-                      ? 'border-blue-600 bg-blue-50 text-blue-700'
-                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  Kochi-Prioritized 5
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handlePresetSwitch('chronological')}
-                  className={`rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
-                    presetMode === 'chronological'
-                      ? 'border-blue-600 bg-blue-50 text-blue-700'
-                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  Strict Next 5 Dates
-                </button>
-              </div>
-            </div>
-
-            {/* 7-Column Event Database Table */}
-            <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
-              <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
-                <div>
-                  <h2 className="text-sm font-semibold text-slate-900">
-                    Worksheet Preview: {SPREADSHEET_TITLE} / {WORKSHEET_TITLE}
+              <div className="overflow-hidden rounded-[24px] border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-[0_2px_12px_rgba(15,23,42,0.03)]">
+                <div className="border-b border-slate-200 dark:border-slate-800 px-6 py-4">
+                  <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                    Excluded Listings ({report?.excludedEvents.length ?? 0})
                   </h2>
-                  <p className="text-xs text-slate-500">
-                    Check up to 5 verified events to include in the Google Sheets export. Click any
-                    event title to inspect source verification details.
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Listings checked from the Kochi calendar that were excluded due to closed
+                    registration, full capacity, past start times, or out-of-scope topics.
                   </p>
                 </div>
-                {!needsAuth && (
-                  <button
-                    type="button"
-                    onClick={handleOpenSyncModal}
-                    disabled={selectedEventsSorted.length === 0}
-                    className="rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
-                  >
-                    Export {selectedEventsSorted.length} Selected Rows
-                  </button>
-                )}
-              </div>
-
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                      <th className="w-10 px-4 py-3 font-medium">Row</th>
-                      <th className="min-w-[220px] px-4 py-3 font-medium">Event</th>
-                      <th className="min-w-[195px] px-4 py-3 font-medium">Date and time</th>
-                      <th className="min-w-[210px] px-4 py-3 font-medium">Location</th>
-                      <th className="min-w-[180px] px-4 py-3 font-medium">Audience</th>
-                      <th className="min-w-[140px] px-4 py-3 font-medium">Registration URL</th>
-                      <th className="min-w-[140px] px-4 py-3 font-medium">Source URL</th>
-                      <th className="min-w-[185px] px-4 py-3 font-medium">Checked at</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200">
-                    {isLoadingEvents &&
-                      Array.from({ length: 5 }).map((_, i) => (
-                        <tr key={i} className="animate-pulse">
-                          <td colSpan={8} className="px-4 py-4">
-                            <div className="h-4 w-full rounded bg-slate-100" />
-                          </td>
-                        </tr>
-                      ))}
-
-                    {!isLoadingEvents && filteredEvents.length === 0 && (
-                      <tr>
-                        <td colSpan={8} className="px-6 py-10 text-center text-slate-500">
-                          No verified upcoming events match your current filter. Clear the search or
-                          refresh live sources.
-                        </td>
-                      </tr>
-                    )}
-
-                    {!isLoadingEvents &&
-                      filteredEvents.map((ev) => {
-                        const isSelected = selectedIds.includes(ev.id);
-                        const exportIndex = selectedEventsSorted.findIndex((s) => s.id === ev.id);
-                        return (
-                          <tr
-                            key={ev.id}
-                            className={`transition-colors hover:bg-slate-50/80 ${
-                              isSelected ? 'bg-blue-50/35' : 'bg-white'
-                            }`}
-                          >
-                            <td className="px-4 py-3.5 align-top">
-                              <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={isSelected}
-                                  onChange={() => toggleSelectEvent(ev.id)}
-                                  className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
-                                  aria-label={`Include ${ev.event} in Google Sheet`}
-                                />
-                                {exportIndex >= 0 && (
-                                  <span className="font-mono text-[11px] tabular-nums text-blue-700 font-medium">
-                                    {exportIndex + 1}
-                                  </span>
-                                )}
-                              </label>
-                            </td>
-
-                            <td className="px-4 py-3.5 align-top">
-                              <button
-                                type="button"
-                                onClick={() => setInspectedEvent(ev)}
-                                className="text-left font-medium text-slate-900 hover:text-blue-700 hover:underline"
-                              >
-                                {ev.event}
-                              </button>
-                              <div className="mt-1 text-[11px] text-slate-500">
-                                {ev.category} · {ev.registrationStatus} · {ev.priceDisplay}
-                              </div>
-                            </td>
-
-                            <td className="px-4 py-3.5 align-top font-mono text-[11px] tabular-nums text-slate-800">
-                              {ev.dateTimeDisplay}
-                            </td>
-
-                            <td className="px-4 py-3.5 align-top text-slate-700">
-                              {ev.location}
-                            </td>
-
-                            <td className="px-4 py-3.5 align-top text-slate-700">
-                              {ev.audience}
-                            </td>
-
-                            <td className="px-4 py-3.5 align-top">
-                              <a
-                                href={ev.registrationUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 font-mono text-[11px] text-blue-700 hover:underline"
-                              >
-                                <span className="max-w-[160px] truncate">
-                                  {ev.registrationUrl.replace(/^https?:\/\//, '')}
-                                </span>
-                                <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
-                              </a>
-                            </td>
-
-                            <td className="px-4 py-3.5 align-top">
-                              <a
-                                href={ev.sourceUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-700 hover:text-slate-900 hover:underline"
-                              >
-                                <span className="max-w-[160px] truncate">
-                                  {ev.sourceUrl.replace(/^https?:\/\//, '')}
-                                </span>
-                                <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
-                              </a>
-                            </td>
-
-                            <td className="px-4 py-3.5 align-top font-mono text-[11px] tabular-nums text-slate-600">
-                              {ev.checkedAt}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </section>
-        )}
-
-        {/* TAB 2: SOURCE AUDIT */}
-        {activeTab === 'audit' && (
-          <section className="space-y-6">
-            <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
-              <h2 className="text-base font-semibold text-slate-900">
-                Crawled Public Event Calendars
-              </h2>
-              <p className="text-xs text-slate-600">
-                Every discovery run inspects live JSON-LD event schedules and official organizer
-                registration pages without submitting forms or personal information.
-              </p>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                {(report?.sourcePagesChecked || [
-                  'https://techsnap.in/events/city/kochi',
-                  'https://techsnap.in/hackathons/city/kochi',
-                  'https://globalai.community/e/r2l6mh6q',
-                ]).map((srcUrl) => (
-                  <a
-                    key={srcUrl}
-                    href={srcUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 px-4 py-3 text-xs font-mono text-slate-800 hover:bg-slate-50"
-                  >
-                    <span className="truncate">{srcUrl.replace(/^https?:\/\//, '')}</span>
-                    <ExternalLink className="h-3.5 w-3.5 shrink-0 text-slate-500" />
-                  </a>
-                ))}
-              </div>
-            </div>
-
-            <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
-              <div className="border-b border-slate-200 px-6 py-4">
-                <h2 className="text-base font-semibold text-slate-900">
-                  Excluded Listings ({report?.excludedEvents.length ?? 0})
-                </h2>
-                <p className="text-xs text-slate-500">
-                  Listings checked from the Kochi calendar that were excluded due to closed
-                  registration, full capacity, past start times, or out-of-scope topics.
-                </p>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                      <th className="px-5 py-3 font-medium">Event</th>
-                      <th className="px-5 py-3 font-medium">Date and time</th>
-                      <th className="px-5 py-3 font-medium">Location</th>
-                      <th className="px-5 py-3 font-medium">Exclusion Reason</th>
-                      <th className="px-5 py-3 font-medium">Source</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200">
-                    {(report?.excludedEvents ?? []).map((ex) => (
-                      <tr key={ex.id} className="hover:bg-slate-50">
-                        <td className="px-5 py-3.5 font-medium text-slate-900">{ex.event}</td>
-                        <td className="px-5 py-3.5 font-mono text-[11px] tabular-nums text-slate-600">
-                          {ex.dateTimeDisplay}
-                        </td>
-                        <td className="px-5 py-3.5 text-slate-700">{ex.location}</td>
-                        <td className="px-5 py-3.5 text-red-700">{ex.reason}</td>
-                        <td className="px-5 py-3.5">
-                          <a
-                            href={ex.sourceUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 font-mono text-[11px] text-blue-700 hover:underline"
-                          >
-                            <span>Inspect</span>
-                            <ExternalLink className="h-3 w-3" />
-                          </a>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </section>
-        )}
-
-        {/* TAB 3: QUALITY CONTROL */}
-        {activeTab === 'quality' && (
-          <section className="space-y-6">
-            <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <h2 className="text-base font-semibold text-slate-900">
-                    Data Quality Control &amp; Live Source Comparison
-                  </h2>
-                  <p className="text-xs text-slate-500">
-                    Compare all {selectedEventsSorted.length} selected records against their live
-                    original event and registration URLs before or after exporting.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={verifyAllSelected}
-                  disabled={isVerifyingAll || selectedEventsSorted.length === 0}
-                  className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap shrink-0"
-                >
-                  <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-                  <span>
-                    {isVerifyingAll
-                      ? 'Checking All Selected Sources...'
-                      : 'Run Live Source Verification'}
-                  </span>
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-4 border-t border-slate-200 pt-4 text-xs">
-                <div>
-                  <div className="text-slate-500">Missing or Empty Fields</div>
-                  <div className="mt-1 font-mono text-base font-semibold tabular-nums text-slate-900">
-                    {qualityAudit.missingFieldCount === 0
-                      ? '0 (All 7 columns populated)'
-                      : `${qualityAudit.missingFieldCount} missing`}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-500">Duplicate Records</div>
-                  <div className="mt-1 font-mono text-base font-semibold text-slate-900">
-                    {qualityAudit.hasDuplicates ? 'Duplicates detected' : 'None (0 duplicates)'}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-500">Ascending Chronological Order</div>
-                  <div className="mt-1 font-mono text-base font-semibold text-slate-900">
-                    {qualityAudit.isSortedAscending ? 'Verified' : 'Unsorted'}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-500">Live URL Checks Completed</div>
-                  <div className="mt-1 font-mono text-base font-semibold tabular-nums text-slate-900">
-                    {qualityAudit.verifiedCount} / {selectedEventsSorted.length}
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                    <th className="px-5 py-3 font-medium">Selected Event</th>
-                    <th className="px-5 py-3 font-medium">Source HTTP</th>
-                    <th className="px-5 py-3 font-medium">Registration HTTP</th>
-                    <th className="px-5 py-3 font-medium">Field Cross-Check</th>
-                    <th className="px-5 py-3 font-medium">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200">
-                  {selectedEventsSorted.map((ev) => {
-                    const v = verifications[ev.id];
-                    return (
-                      <tr key={ev.id} className="hover:bg-slate-50">
-                        <td className="px-5 py-3.5">
-                          <div className="font-medium text-slate-900">{ev.event}</div>
-                          <div className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-500">
-                            {ev.dateTimeDisplay}
-                          </div>
-                        </td>
-                        <td className="px-5 py-3.5 font-mono tabular-nums">
-                          {v ? (
-                            <span className={v.sourceReachable ? 'text-emerald-700' : 'text-red-700'}>
-                              HTTP {v.sourceHttpStatus}
-                            </span>
-                          ) : (
-                            <span className="text-slate-400">Not run</span>
-                          )}
-                        </td>
-                        <td className="px-5 py-3.5 font-mono tabular-nums">
-                          {v ? (
-                            <span
-                              className={
-                                v.registrationReachable ? 'text-emerald-700' : 'text-red-700'
-                              }
-                            >
-                              HTTP {v.registrationHttpStatus}
-                            </span>
-                          ) : (
-                            <span className="text-slate-400">Not run</span>
-                          )}
-                        </td>
-                        <td className="px-5 py-3.5 text-slate-700">
-                          {v ? (
-                            <span>
-                              Name {v.nameMatch ? 'match' : 'check'} · Venue{' '}
-                              {v.venueMatch ? 'match' : 'check'} · Registration{' '}
-                              {v.registrationOpenConfirmed ? 'open' : 'review'}
-                            </span>
-                          ) : (
-                            <span className="text-slate-500">
-                              Click Verify to compare row against live source HTML
-                            </span>
-                          )}
-                        </td>
-                        <td className="px-5 py-3.5">
-                          <button
-                            type="button"
-                            onClick={() => verifySingleEvent(ev)}
-                            disabled={verifyingId === ev.id}
-                            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50"
-                          >
-                            {verifyingId === ev.id ? 'Checking...' : 'Verify'}
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        )}
-
-        {/* TAB 4: GOOGLE SHEETS SYNC */}
-        {activeTab === 'sheets' && (
-          <section className="space-y-6">
-            <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
-              <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <h2 className="text-base font-semibold text-slate-900">
-                    Google Sheets Database: {SPREADSHEET_TITLE}
-                  </h2>
-                  <p className="mt-1 text-xs text-slate-600">
-                    Creates a private Google Sheets spreadsheet named{' '}
-                    <span className="font-medium text-slate-900">{SPREADSHEET_TITLE}</span> with a
-                    single worksheet named{' '}
-                    <span className="font-medium text-slate-900">{WORKSHEET_TITLE}</span>, frozen
-                    header row, enabled filters, adjusted column widths, and the{' '}
-                    {selectedEventsSorted.length} sorted verified events.
-                  </p>
-                </div>
-
-                {needsAuth ? (
-                  <GoogleSignInButton
-                    onClick={handleLogin}
-                    disabled={isLoggingIn}
-                    label={isLoggingIn ? 'Signing in...' : 'Sign in with Google'}
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    onClick={handleOpenSyncModal}
-                    disabled={selectedEventsSorted.length === 0}
-                    className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0"
-                  >
-                    <FileSpreadsheet className="h-4 w-4" aria-hidden="true" />
-                    <span>
-                      {existingSheet
-                        ? 'Update Campus Opportunities Sheet'
-                        : 'Create & Populate Campus Opportunities'}
-                    </span>
-                  </button>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 gap-4 border-t border-slate-200 pt-4 sm:grid-cols-3 text-xs">
-                <div>
-                  <div className="text-slate-500">Google Account</div>
-                  <div className="mt-1 font-medium text-slate-900">
-                    {needsAuth
-                      ? 'Sign-in required to create sheet'
-                      : user?.email || user?.displayName || 'Connected'}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-500">Target Spreadsheet Status</div>
-                  <div className="mt-1 font-medium text-slate-900">
-                    {existingSheet ? (
-                      <a
-                        href={existingSheet.webViewLink}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-blue-700 hover:underline"
-                      >
-                        <span>Found &ldquo;{existingSheet.name}&rdquo;</span>
-                        <ExternalLink className="h-3.5 w-3.5" />
-                      </a>
-                    ) : (
-                      'Ready to create new spreadsheet'
-                    )}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-500">Exact Column Schema (7)</div>
-                  <div className="mt-1 font-mono text-[11px] text-slate-700">
-                    {SHEET_HEADERS.join(' · ')}
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {syncResult && (
-              <div className="rounded-xl border border-emerald-200 bg-white p-6 space-y-4">
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="flex items-start gap-2.5">
-                    <CheckCircle2 className="h-5 w-5 text-emerald-600 shrink-0 mt-0.5" />
-                    <div>
-                      <h3 className="text-sm font-semibold text-slate-900">
-                        Spreadsheet Created &amp; Verified in Google Sheets
-                      </h3>
-                      <p className="text-xs text-slate-600">
-                        Read-back confirmed {syncResult.writtenRows.length} rows in{' '}
-                        {syncResult.spreadsheetTitle} / {syncResult.worksheetTitle} · Frozen header:{' '}
-                        {syncResult.frozenHeaderRow ? 'Yes' : 'No'} · Filter enabled:{' '}
-                        {syncResult.filterEnabled ? 'Yes' : 'No'} · Synced at{' '}
-                        <span className="font-mono">{syncResult.syncedAtIst}</span>
-                      </p>
-                    </div>
-                  </div>
-                  <a
-                    href={syncResult.spreadsheetUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
-                  >
-                    <span>Open in Google Sheets</span>
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
-                </div>
-
-                <div className="overflow-x-auto rounded-lg border border-slate-200">
+                <div className="overflow-x-auto">
                   <table className="w-full border-collapse text-left text-xs">
                     <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-slate-700">
-                        {syncResult.headers.map((h) => (
-                          <th key={h} className="px-3.5 py-2.5 font-medium whitespace-nowrap">
-                            {h}
-                          </th>
-                        ))}
+                      <tr className="border-b border-slate-200 dark:border-slate-800 bg-[#FAFBFD] dark:bg-slate-800/50 text-slate-600 dark:text-slate-400">
+                        <th className="px-5 py-3 font-medium">Event</th>
+                        <th className="px-5 py-3 font-medium">Date and time</th>
+                        <th className="px-5 py-3 font-medium">Location</th>
+                        <th className="px-5 py-3 font-medium">Exclusion Reason</th>
+                        <th className="px-5 py-3 font-medium">Source</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-200">
-                      {syncResult.writtenRows.map((row, idx) => (
-                        <tr key={idx}>
-                          {row.map((cell, cIdx) => (
-                            <td
-                              key={cIdx}
-                              className={`px-3.5 py-2.5 align-top ${
-                                cIdx === 1 || cIdx === 6
-                                  ? 'font-mono text-[11px] tabular-nums whitespace-nowrap'
-                                  : ''
-                              }`}
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {(report?.excludedEvents ?? []).map((ex) => (
+                        <tr key={ex.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                          <td className="px-5 py-3.5 font-medium text-slate-900 dark:text-slate-100">
+                            {ex.event}
+                          </td>
+                          <td className="px-5 py-3.5 font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-400">
+                            {ex.dateTimeDisplay}
+                          </td>
+                          <td className="px-5 py-3.5 text-slate-700 dark:text-slate-300">
+                            {ex.location}
+                          </td>
+                          <td className="px-5 py-3.5 text-red-700 dark:text-red-400">
+                            {ex.reason}
+                          </td>
+                          <td className="px-5 py-3.5">
+                            <a
+                              href={ex.sourceUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 font-mono text-[11px] text-[#5B55EC] dark:text-indigo-300 hover:underline"
                             >
-                              {cell}
-                            </td>
-                          ))}
+                              <span>Inspect</span>
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
               </div>
-            )}
-          </section>
-        )}
-      </main>
+            </section>
+          )}
+
+          {/* TAB 3: QUALITY CONTROL */}
+          {activeTab === 'quality' && (
+            <section className="space-y-5">
+              <div className="rounded-[24px] border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-[0_2px_12px_rgba(15,23,42,0.03)] space-y-5">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                      Data Quality Control &amp; Live Source Comparison
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Compare all {selectedEventsSorted.length} selected records against their live
+                      original event and registration URLs before or after exporting.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={verifyAllSelected}
+                    disabled={isVerifyingAll || selectedEventsSorted.length === 0}
+                    className="inline-flex items-center gap-2 rounded-full bg-[#6561F5] px-5 py-2 text-xs font-medium text-white hover:bg-[#5550E6] disabled:opacity-60 whitespace-nowrap shrink-0"
+                  >
+                    <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                    <span>
+                      {isVerifyingAll
+                        ? 'Checking All Selected Sources...'
+                        : 'Run Live Source Verification'}
+                    </span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 border-t border-slate-200 dark:border-slate-800 pt-4 sm:grid-cols-4 text-xs">
+                  <div className="rounded-2xl bg-[#F4F5FA] dark:bg-slate-800/60 p-3.5">
+                    <div className="text-slate-500 dark:text-slate-400">Missing or Empty Fields</div>
+                    <div className="mt-1 font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-white">
+                      {qualityAudit.missingFieldCount === 0
+                        ? '0 (All 7 populated)'
+                        : `${qualityAudit.missingFieldCount} missing`}
+                    </div>
+                  </div>
+                  <div className="rounded-2xl bg-[#F4F5FA] dark:bg-slate-800/60 p-3.5">
+                    <div className="text-slate-500 dark:text-slate-400">Duplicate Records</div>
+                    <div className="mt-1 font-mono text-sm font-semibold text-slate-900 dark:text-white">
+                      {qualityAudit.hasDuplicates ? 'Duplicates detected' : 'None (0 duplicates)'}
+                    </div>
+                  </div>
+                  <div className="rounded-2xl bg-[#F4F5FA] dark:bg-slate-800/60 p-3.5">
+                    <div className="text-slate-500 dark:text-slate-400">Chronological Order</div>
+                    <div className="mt-1 font-mono text-sm font-semibold text-slate-900 dark:text-white">
+                      {qualityAudit.isSortedAscending ? 'Ascending Verified' : 'Unsorted'}
+                    </div>
+                  </div>
+                  <div className="rounded-2xl bg-[#F4F5FA] dark:bg-slate-800/60 p-3.5">
+                    <div className="text-slate-500 dark:text-slate-400">Live URL Checks</div>
+                    <div className="mt-1 font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-white">
+                      {qualityAudit.verifiedCount} / {selectedEventsSorted.length}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="overflow-hidden rounded-[24px] border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-[0_2px_12px_rgba(15,23,42,0.03)]">
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-800 bg-[#FAFBFD] dark:bg-slate-800/50 text-slate-600 dark:text-slate-400">
+                        <th className="px-5 py-3 font-medium">Selected Event</th>
+                        <th className="px-5 py-3 font-medium">Source HTTP</th>
+                        <th className="px-5 py-3 font-medium">Registration HTTP</th>
+                        <th className="px-5 py-3 font-medium">Field Cross-Check</th>
+                        <th className="px-5 py-3 font-medium">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {selectedEventsSorted.map((ev) => {
+                        const v = verifications[ev.id];
+                        return (
+                          <tr key={ev.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                            <td className="px-5 py-3.5">
+                              <div className="font-semibold text-slate-900 dark:text-slate-100">
+                                {ev.event}
+                              </div>
+                              <div className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                                {ev.dateTimeDisplay}
+                              </div>
+                            </td>
+                            <td className="px-5 py-3.5 font-mono tabular-nums">
+                              {v ? (
+                                <span
+                                  className={
+                                    v.sourceReachable
+                                      ? 'text-emerald-700 dark:text-emerald-400'
+                                      : 'text-red-700 dark:text-red-400'
+                                  }
+                                >
+                                  HTTP {v.sourceHttpStatus}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">Not run</span>
+                              )}
+                            </td>
+                            <td className="px-5 py-3.5 font-mono tabular-nums">
+                              {v ? (
+                                <span
+                                  className={
+                                    v.registrationReachable
+                                      ? 'text-emerald-700 dark:text-emerald-400'
+                                      : 'text-red-700 dark:text-red-400'
+                                  }
+                                >
+                                  HTTP {v.registrationHttpStatus}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">Not run</span>
+                              )}
+                            </td>
+                            <td className="px-5 py-3.5 text-slate-700 dark:text-slate-300">
+                              {v ? (
+                                <span>
+                                  Name {v.nameMatch ? 'match' : 'check'} · Venue{' '}
+                                  {v.venueMatch ? 'match' : 'check'} · Registration{' '}
+                                  {v.registrationOpenConfirmed ? 'open' : 'review'}
+                                </span>
+                              ) : (
+                                <span className="text-slate-500 dark:text-slate-400">
+                                  Click Verify to compare row against live source HTML
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-5 py-3.5">
+                              <button
+                                type="button"
+                                onClick={() => verifySingleEvent(ev)}
+                                disabled={verifyingId === ev.id}
+                                className="rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-200 hover:border-[#6561F5]/50 disabled:opacity-50"
+                              >
+                                {verifyingId === ev.id ? 'Checking...' : 'Verify'}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* TAB 4: GOOGLE SHEETS SYNC */}
+          {activeTab === 'sheets' && (
+            <section className="space-y-5">
+              <div className="rounded-[24px] border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-[0_2px_12px_rgba(15,23,42,0.03)] space-y-5">
+                <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                      Google Sheets Database: {SPREADSHEET_TITLE}
+                    </h2>
+                    <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+                      Creates a private Google Sheets spreadsheet named{' '}
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        {SPREADSHEET_TITLE}
+                      </span>{' '}
+                      with a single worksheet named{' '}
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        {WORKSHEET_TITLE}
+                      </span>
+                      , frozen header row, enabled filters, adjusted column widths, and the{' '}
+                      {selectedEventsSorted.length} sorted verified events.
+                    </p>
+                  </div>
+
+                  {needsAuth ? (
+                    <GoogleSignInButton
+                      onClick={handleLogin}
+                      disabled={isLoggingIn}
+                      label={isLoggingIn ? 'Signing in...' : 'Sign in with Google'}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleOpenSyncModal}
+                      disabled={selectedEventsSorted.length === 0}
+                      className="inline-flex items-center gap-2 rounded-full bg-[#6561F5] px-5 py-2.5 text-xs font-medium text-white hover:bg-[#5550E6] disabled:opacity-50 whitespace-nowrap shrink-0 shadow-[0_6px_16px_rgba(101,97,245,0.28)]"
+                    >
+                      <FileSpreadsheet className="h-4 w-4" aria-hidden="true" />
+                      <span>
+                        {existingSheet
+                          ? 'Update Campus Opportunities Sheet'
+                          : 'Create & Populate Campus Opportunities'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 border-t border-slate-200 dark:border-slate-800 pt-4 sm:grid-cols-3 text-xs">
+                  <div className="rounded-2xl bg-[#F4F5FA] dark:bg-slate-800/60 p-4">
+                    <div className="text-slate-500 dark:text-slate-400">Google Account</div>
+                    <div className="mt-1 font-semibold text-slate-900 dark:text-white truncate">
+                      {needsAuth
+                        ? 'Sign-in required to create sheet'
+                        : user?.email || user?.displayName || 'Connected'}
+                    </div>
+                  </div>
+                  <div className="rounded-2xl bg-[#F4F5FA] dark:bg-slate-800/60 p-4">
+                    <div className="text-slate-500 dark:text-slate-400">
+                      Target Spreadsheet Status
+                    </div>
+                    <div className="mt-1 font-semibold text-slate-900 dark:text-white">
+                      {existingSheet ? (
+                        <a
+                          href={existingSheet.webViewLink}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[#5B55EC] dark:text-indigo-300 hover:underline"
+                        >
+                          <span>Found &ldquo;{existingSheet.name}&rdquo;</span>
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </a>
+                      ) : (
+                        'Ready to create new spreadsheet'
+                      )}
+                    </div>
+                  </div>
+                  <div className="rounded-2xl bg-[#F4F5FA] dark:bg-slate-800/60 p-4">
+                    <div className="text-slate-500 dark:text-slate-400">
+                      Exact Column Schema (7)
+                    </div>
+                    <div className="mt-1 font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                      {SHEET_HEADERS.join(' · ')}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {syncResult && (
+                <div className="rounded-[24px] border border-emerald-200 dark:border-emerald-900/60 bg-white dark:bg-slate-900 p-6 shadow-[0_2px_12px_rgba(15,23,42,0.03)] space-y-4">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex items-start gap-2.5">
+                      <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                      <div>
+                        <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                          Spreadsheet Created &amp; Verified in Google Sheets
+                        </h3>
+                        <p className="text-xs text-slate-600 dark:text-slate-400">
+                          Read-back confirmed {syncResult.writtenRows.length} rows in{' '}
+                          {syncResult.spreadsheetTitle} / {syncResult.worksheetTitle} · Frozen
+                          header: {syncResult.frozenHeaderRow ? 'Yes' : 'No'} · Filter enabled:{' '}
+                          {syncResult.filterEnabled ? 'Yes' : 'No'} · Synced at{' '}
+                          <span className="font-mono">{syncResult.syncedAtIst}</span>
+                        </p>
+                      </div>
+                    </div>
+                    <a
+                      href={syncResult.spreadsheetUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-2 rounded-full bg-slate-900 dark:bg-[#6561F5] px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 dark:hover:bg-[#5550E6] whitespace-nowrap shrink-0"
+                    >
+                      <span>Open in Google Sheets</span>
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  </div>
+
+                  <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800">
+                    <table className="w-full border-collapse text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-slate-800 bg-[#FAFBFD] dark:bg-slate-800/50 text-slate-700 dark:text-slate-300">
+                          {syncResult.headers.map((h) => (
+                            <th key={h} className="px-3.5 py-2.5 font-medium whitespace-nowrap">
+                              {h}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {syncResult.writtenRows.map((row, idx) => (
+                          <tr key={idx}>
+                            {row.map((cell, cIdx) => (
+                              <td
+                                key={cIdx}
+                                className={`px-3.5 py-2.5 align-top text-slate-800 dark:text-slate-200 ${
+                                  cIdx === 1 || cIdx === 6
+                                    ? 'font-mono text-[11px] tabular-nums whitespace-nowrap'
+                                    : ''
+                                }`}
+                              >
+                                {cell}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+      </div>
 
       <SheetConfirmModal
         isOpen={isConfirmModalOpen}
@@ -1080,6 +1669,8 @@ export default function App() {
         event={inspectedEvent}
         verificationResult={inspectedEvent ? verifications[inspectedEvent.id] : undefined}
         isVerifying={Boolean(inspectedEvent && verifyingId === inspectedEvent.id)}
+        isReminded={Boolean(inspectedEvent && isEventReminded(inspectedEvent))}
+        onToggleReminder={handleToggleSingleReminder}
         onVerify={verifySingleEvent}
         onClose={() => setInspectedEvent(null)}
       />

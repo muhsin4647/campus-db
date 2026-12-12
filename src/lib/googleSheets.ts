@@ -95,7 +95,7 @@ export async function createOrPopulateCampusSheet(
       body: JSON.stringify({
         properties: {
           title: SPREADSHEET_TITLE,
-          locale: 'en_IN',
+          locale: 'en_GB',
           timeZone: 'Asia/Kolkata',
         },
         sheets: [
@@ -158,7 +158,7 @@ export async function createOrPopulateCampusSheet(
       }
     }
     if (prepRequests.length > 0) {
-      await fetch(
+      const prepRes = await fetch(
         `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
         {
           method: 'POST',
@@ -169,17 +169,25 @@ export async function createOrPopulateCampusSheet(
           body: JSON.stringify({ requests: prepRequests }),
         }
       );
+      if (!prepRes.ok) {
+        const errBody = await prepRes.text();
+        throw new Error(`Failed to prepare existing worksheet (${prepRes.status}): ${errBody}`);
+      }
     }
 
     // Clear previous values before writing fresh verified rows
-    const rangeClear = encodeURIComponent(`'${WORKSHEET_TITLE}'!A1:Z100`);
-    await fetch(
+    const rangeClear = encodeURIComponent(`'${WORKSHEET_TITLE}'`);
+    const clearRes = await fetch(
       `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${rangeClear}:clear`,
       {
         method: 'POST',
         headers: { Authorization: `Bearer ${accessToken}` },
       }
     );
+    if (!clearRes.ok) {
+      const errBody = await clearRes.text();
+      throw new Error(`Failed to clear existing worksheet (${clearRes.status}): ${errBody}`);
+    }
   }
 
   const rows: string[][] = sortedEvents.map((ev) => [
@@ -304,11 +312,11 @@ export async function createOrPopulateCampusSheet(
           userEnteredFormat: {
             textFormat: {
               fontFamily: 'JetBrains Mono',
-              fontSize: 9.5,
+              fontSize: 9,
             },
           },
         },
-        fields: 'userEnteredFormat.textFormat',
+        fields: 'userEnteredFormat.textFormat(fontFamily,fontSize)',
       },
     },
     {
@@ -324,11 +332,11 @@ export async function createOrPopulateCampusSheet(
           userEnteredFormat: {
             textFormat: {
               fontFamily: 'JetBrains Mono',
-              fontSize: 9.5,
+              fontSize: 9,
             },
           },
         },
-        fields: 'userEnteredFormat.textFormat',
+        fields: 'userEnteredFormat.textFormat(fontFamily,fontSize)',
       },
     },
     {

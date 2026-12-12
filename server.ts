@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -9,6 +10,12 @@ import type {
   RegistrationStatus,
   SourceVerificationResult,
 } from './src/types/events.ts';
+import {
+  getSupabaseServerClient,
+  isSafePublicHttpUrl,
+  isSupabaseConfigured,
+  verifyFirebaseBearerToken,
+} from './src/lib/supabaseServer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -566,6 +573,11 @@ app.post('/api/events/verify-source', async (req, res) => {
     return;
   }
 
+  if (!isSafePublicHttpUrl(sourceUrl) || !isSafePublicHttpUrl(registrationUrl)) {
+    res.status(400).json({ error: 'Only valid public http/https URLs are permitted.' });
+    return;
+  }
+
   const checkedAt = formatIstTimestamp(new Date());
   const [srcRes, regRes] = await Promise.all([
     fetchTextWithTimeout(sourceUrl),
@@ -609,6 +621,370 @@ app.post('/api/events/verify-source', async (req, res) => {
   };
 
   res.json(result);
+});
+
+// Supabase Database Proxy Routes
+app.get('/api/db/events', async (_req, res) => {
+  const supabase = getSupabaseServerClient();
+  if (!supabase) {
+    res.json({
+      configured: false,
+      schemaReady: false,
+      verifiedEvents: [],
+      excludedEvents: [],
+    });
+    return;
+  }
+
+  try {
+    const [eventsRes, excludedRes] = await Promise.all([
+      supabase
+        .from('campus_events')
+        .select(
+          'id,event,date_time_display,start_iso,end_iso,location,city,mode,category,organizer,audience,registration_url,source_url,checked_at,registration_status,is_local_kochi_kerala,priority_rank,verification_notes,price_display'
+        )
+        .order('start_iso', { ascending: true }),
+      supabase
+        .from('excluded_events')
+        .select('id,event,date_time_display,location,source_url,registration_url,reason,checked_at')
+        .order('event', { ascending: true }),
+    ]);
+
+    if (eventsRes.error || excludedRes.error) {
+      const code = eventsRes.error?.code || excludedRes.error?.code;
+      if (code === '42P01' || code === 'PGRST205') {
+        res.json({
+          configured: true,
+          schemaReady: false,
+          verifiedEvents: [],
+          excludedEvents: [],
+          message: 'Run /supabase/schema.sql in your Supabase SQL Editor to initialize tables.',
+        });
+        return;
+      }
+      console.error('Supabase read error:', eventsRes.error?.message || excludedRes.error?.message);
+      res.status(500).json({ error: 'Unable to load stored events from database.' });
+      return;
+    }
+
+    const verifiedEvents: CampusEvent[] = (eventsRes.data || []).map((row) => ({
+      id: String(row.id),
+      event: String(row.event),
+      dateTimeDisplay: String(row.date_time_display),
+      startIso: String(row.start_iso),
+      endIso: row.end_iso ? String(row.end_iso) : undefined,
+      location: String(row.location),
+      city: String(row.city),
+      mode: (row.mode as AttendanceMode) || 'Offline',
+      category: String(row.category),
+      organizer: String(row.organizer),
+      audience: String(row.audience),
+      registrationUrl: String(row.registration_url),
+      sourceUrl: String(row.source_url),
+      checkedAt: String(row.checked_at),
+      registrationStatus: (row.registration_status as RegistrationStatus) || 'Open',
+      isLocalKochiKerala: Boolean(row.is_local_kochi_kerala),
+      priorityRank: Number(row.priority_rank) || 3,
+      verificationNotes: String(row.verification_notes || ''),
+      priceDisplay: String(row.price_display || 'Unknown'),
+    }));
+
+    const excludedEvents: ExcludedEvent[] = (excludedRes.data || []).map((row) => ({
+      id: String(row.id),
+      event: String(row.event),
+      dateTimeDisplay: String(row.date_time_display),
+      location: String(row.location),
+      sourceUrl: String(row.source_url),
+      registrationUrl: String(row.registration_url),
+      reason: String(row.reason),
+      checkedAt: String(row.checked_at),
+    }));
+
+    res.json({
+      configured: true,
+      schemaReady: true,
+      verifiedEvents,
+      excludedEvents,
+    });
+  } catch (err) {
+    console.error('Unexpected Supabase read failure:', err);
+    res.status(500).json({ error: 'Unable to load stored events from database.' });
+  }
+});
+
+app.post('/api/db/events/sync', async (req, res) => {
+  const authUser = await verifyFirebaseBearerToken(req.headers.authorization);
+  if (!authUser) {
+    res.status(401).json({ error: 'Sign in with Google to sync events to Supabase.' });
+    return;
+  }
+
+  const supabase = getSupabaseServerClient();
+  if (!supabase || !isSupabaseConfigured()) {
+    res.status(503).json({
+      error: 'Database credentials are not configured in server environment secrets.',
+    });
+    return;
+  }
+
+  const body = req.body as {
+    verifiedEvents?: unknown;
+    excludedEvents?: unknown;
+  };
+
+  if (!Array.isArray(body.verifiedEvents) || body.verifiedEvents.length > 100) {
+    res.status(400).json({ error: 'verifiedEvents must be an array of at most 100 items.' });
+    return;
+  }
+  const rawExcluded = Array.isArray(body.excludedEvents) ? body.excludedEvents.slice(0, 100) : [];
+
+  const cleanEvents = (body.verifiedEvents as CampusEvent[])
+    .filter(
+      (ev) =>
+        ev &&
+        typeof ev.id === 'string' &&
+        typeof ev.event === 'string' &&
+        typeof ev.startIso === 'string' &&
+        isSafePublicHttpUrl(ev.sourceUrl) &&
+        isSafePublicHttpUrl(ev.registrationUrl)
+    )
+    .map((ev) => ({
+      id: ev.id.slice(0, 120),
+      event: ev.event.slice(0, 300),
+      date_time_display: String(ev.dateTimeDisplay || 'Unknown').slice(0, 160),
+      start_iso: ev.startIso,
+      end_iso: ev.endIso || null,
+      location: String(ev.location || 'Unknown').slice(0, 300),
+      city: String(ev.city || 'Unknown').slice(0, 120),
+      mode: ev.mode === 'Online' || ev.mode === 'Hybrid' ? ev.mode : 'Offline',
+      category: String(ev.category || 'Community Event').slice(0, 120),
+      organizer: String(ev.organizer || 'Community Organizer').slice(0, 160),
+      audience: String(ev.audience || 'Unknown').slice(0, 200),
+      registration_url: ev.registrationUrl,
+      source_url: ev.sourceUrl,
+      checked_at: String(ev.checkedAt || formatIstTimestamp(new Date())).slice(0, 120),
+      registration_status: String(ev.registrationStatus || 'Open').slice(0, 80),
+      is_local_kochi_kerala: Boolean(ev.isLocalKochiKerala),
+      priority_rank: Number.isFinite(Number(ev.priorityRank)) ? Number(ev.priorityRank) : 3,
+      verification_notes: String(ev.verificationNotes || '').slice(0, 500),
+      price_display: String(ev.priceDisplay || 'Unknown').slice(0, 80),
+      updated_at: new Date().toISOString(),
+    }));
+
+  const cleanExcluded = (rawExcluded as ExcludedEvent[])
+    .filter(
+      (ex) =>
+        ex &&
+        typeof ex.id === 'string' &&
+        typeof ex.event === 'string' &&
+        isSafePublicHttpUrl(ex.sourceUrl)
+    )
+    .map((ex) => ({
+      id: ex.id.slice(0, 120),
+      event: ex.event.slice(0, 300),
+      date_time_display: String(ex.dateTimeDisplay || 'Unknown').slice(0, 160),
+      location: String(ex.location || 'Unknown').slice(0, 300),
+      source_url: ex.sourceUrl,
+      registration_url: isSafePublicHttpUrl(ex.registrationUrl) ? ex.registrationUrl : ex.sourceUrl,
+      reason: String(ex.reason || 'Excluded').slice(0, 300),
+      checked_at: String(ex.checkedAt || formatIstTimestamp(new Date())).slice(0, 120),
+      updated_at: new Date().toISOString(),
+    }));
+
+  try {
+    if (cleanEvents.length > 0) {
+      const { error } = await supabase
+        .from('campus_events')
+        .upsert(cleanEvents, { onConflict: 'id' });
+      if (error) {
+        console.error('Supabase campus_events upsert failed:', error.message);
+        res.status(500).json({ error: 'Unable to save verified events to database.' });
+        return;
+      }
+    }
+
+    if (cleanExcluded.length > 0) {
+      const { error } = await supabase
+        .from('excluded_events')
+        .upsert(cleanExcluded, { onConflict: 'id' });
+      if (error) {
+        console.error('Supabase excluded_events upsert failed:', error.message);
+        res.status(500).json({ error: 'Unable to save audit exclusions to database.' });
+        return;
+      }
+    }
+
+    res.json({
+      configured: true,
+      syncedCount: cleanEvents.length,
+      excludedCount: cleanExcluded.length,
+    });
+  } catch (err) {
+    console.error('Unexpected Supabase sync error:', err);
+    res.status(500).json({ error: 'Unable to save records to database.' });
+  }
+});
+
+app.get('/api/db/reminders', async (req, res) => {
+  const authUser = await verifyFirebaseBearerToken(req.headers.authorization);
+  if (!authUser) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const supabase = getSupabaseServerClient();
+  if (!supabase) {
+    res.json({ configured: false, preferences: null });
+    return;
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('reminder_preferences')
+      .select(
+        'auto_remind_hackathons_and_meetups,reminded_event_ids,dismissed_alert_ids,fired_browser_alert_ids'
+      )
+      .eq('user_uid', authUser.uid)
+      .maybeSingle();
+
+    if (error) {
+      console.error('Supabase reminders read failed:', error.message);
+      res.status(500).json({ error: 'Unable to load reminder preferences.' });
+      return;
+    }
+
+    if (!data) {
+      res.json({ configured: true, preferences: null });
+      return;
+    }
+
+    res.json({
+      configured: true,
+      preferences: {
+        autoRemindHackathonsAndMeetups: Boolean(data.auto_remind_hackathons_and_meetups),
+        remindedEventIds: Array.isArray(data.reminded_event_ids)
+          ? data.reminded_event_ids.map(String)
+          : [],
+        dismissedAlertIds: Array.isArray(data.dismissed_alert_ids)
+          ? data.dismissed_alert_ids.map(String)
+          : [],
+        firedBrowserAlertIds: Array.isArray(data.fired_browser_alert_ids)
+          ? data.fired_browser_alert_ids.map(String)
+          : [],
+      },
+    });
+  } catch (err) {
+    console.error('Unexpected reminders read error:', err);
+    res.status(500).json({ error: 'Unable to load reminder preferences.' });
+  }
+});
+
+app.put('/api/db/reminders', async (req, res) => {
+  const authUser = await verifyFirebaseBearerToken(req.headers.authorization);
+  if (!authUser) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const supabase = getSupabaseServerClient();
+  if (!supabase) {
+    res.status(503).json({ error: 'Database not configured.' });
+    return;
+  }
+
+  const body = req.body as {
+    autoRemindHackathonsAndMeetups?: unknown;
+    remindedEventIds?: unknown;
+    dismissedAlertIds?: unknown;
+    firedBrowserAlertIds?: unknown;
+  };
+
+  const toStringList = (val: unknown): string[] =>
+    Array.isArray(val)
+      ? val.filter((x): x is string => typeof x === 'string').slice(0, 100)
+      : [];
+
+  try {
+    const { error } = await supabase.from('reminder_preferences').upsert(
+      {
+        user_uid: authUser.uid,
+        user_email: authUser.email,
+        auto_remind_hackathons_and_meetups: Boolean(body.autoRemindHackathonsAndMeetups),
+        reminded_event_ids: toStringList(body.remindedEventIds),
+        dismissed_alert_ids: toStringList(body.dismissedAlertIds),
+        fired_browser_alert_ids: toStringList(body.firedBrowserAlertIds),
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'user_uid' }
+    );
+
+    if (error) {
+      console.error('Supabase reminders write failed:', error.message);
+      res.status(500).json({ error: 'Unable to update reminder preferences.' });
+      return;
+    }
+
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Unexpected reminders write error:', err);
+    res.status(500).json({ error: 'Unable to update reminder preferences.' });
+  }
+});
+
+app.post('/api/db/sheet-logs', async (req, res) => {
+  const authUser = await verifyFirebaseBearerToken(req.headers.authorization);
+  if (!authUser) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const supabase = getSupabaseServerClient();
+  if (!supabase) {
+    res.status(503).json({ error: 'Database not configured.' });
+    return;
+  }
+
+  const body = req.body as {
+    spreadsheetId?: unknown;
+    spreadsheetUrl?: unknown;
+    rowCount?: unknown;
+    syncedAtIst?: unknown;
+  };
+
+  if (
+    typeof body.spreadsheetId !== 'string' ||
+    typeof body.spreadsheetUrl !== 'string' ||
+    !isSafePublicHttpUrl(body.spreadsheetUrl) ||
+    !Number.isInteger(body.rowCount) ||
+    Number(body.rowCount) < 1
+  ) {
+    res.status(400).json({ error: 'Invalid sheet sync log payload.' });
+    return;
+  }
+
+  try {
+    const { error } = await supabase.from('sheet_sync_logs').insert({
+      user_uid: authUser.uid,
+      spreadsheet_id: body.spreadsheetId.slice(0, 128),
+      spreadsheet_url: body.spreadsheetUrl,
+      row_count: Number(body.rowCount),
+      synced_at_ist:
+        typeof body.syncedAtIst === 'string'
+          ? body.syncedAtIst.slice(0, 120)
+          : formatIstTimestamp(new Date()),
+    });
+
+    if (error) {
+      console.error('Supabase sheet_sync_logs insert failed:', error.message);
+      res.status(500).json({ error: 'Unable to record sheet sync log.' });
+      return;
+    }
+
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Unexpected sheet_sync_logs error:', err);
+    res.status(500).json({ error: 'Unable to record sheet sync log.' });
+  }
 });
 
 async function startServer() {
